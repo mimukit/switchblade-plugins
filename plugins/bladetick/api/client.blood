@@ -5,8 +5,10 @@ pub const API_BASE: str = "https://api.ticktick.com"
 /// The key in `plugin.Secrets` of the token that TickTick has accepted.
 pub const TOKEN_KEY: str = "token"
 
-/// JSON decoding costs about 10 fuel per byte, and an event may use 5,000,000.
-priv const MAX_JSON_BYTES: u64 = 200_000
+/// The most fuel that `decode_json` may use by estimate. An event may use 5,000,000. The rest is for
+/// the event itself and for the work on the decoded value.
+priv const MAX_DECODE_FUEL: u64 = 4_000_000
+priv const BYTE_FUEL: u64 = 50
 priv const MAX_JSON_DEPTH: u64 = 32
 
 /// Why a request to TickTick failed.
@@ -20,8 +22,10 @@ pub enum ApiError {
     Offline { detail: str }
     /// Any other HTTP status.
     Status { code: u16 }
-    /// The reply is not the JSON that the endpoint documents, or it is too large.
+    /// The reply is not the JSON that the endpoint documents.
     BadReply
+    /// Decoding the reply could use more fuel than one event has.
+    TooLarge
 }
 
 pub fn ApiError.message(error: ApiError) -> str {
@@ -35,6 +39,7 @@ pub fn ApiError.message(error: ApiError) -> str {
         },
         .Status { code } => "TickTick returned HTTP $code. Try again later.",
         .BadReply => "TickTick sent a reply that this plugin cannot read. Try again later.",
+        .TooLarge => "The reply from TickTick is too large for this plugin.",
     }
 }
 
@@ -74,9 +79,23 @@ pub fn read_reply(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<V
     }
 }
 
-/// Decode a reply body. A body above the safe size fails before the decoder can run out of fuel.
+/// An upper estimate of the fuel that `decode_json` uses for `body`. The number of values decides the
+/// cost, not the number of bytes: `[[[]]]` costs 600 fuel per byte and a row of a real list costs 45.
+/// Each factor is a little above the worst measured shape. Counting costs less than 1 fuel per byte
+/// for each character.
+priv fn decode_fuel(body: Vec<u8>) -> u64 {
+    body.len() * BYTE_FUEL
+        + std.bytes.count_byte(body, ',') * 420
+        + std.bytes.count_byte(body, '[') * 1_150
+        + std.bytes.count_byte(body, '{') * 2_200
+        + std.bytes.count_byte(body, '"') * 210
+        + std.bytes.count_byte(body, '\\') * 210
+}
+
+/// Decode a reply body. A body that could run out of fuel fails before the decoder starts.
 pub fn decode_json(body: Vec<u8>) -> Result<std.json.Value, ApiError> {
-    if body.len() > MAX_JSON_BYTES { return .Err(.BadReply) }
+    // The first test keeps the count itself cheap for a body of megabytes.
+    if body.len() > MAX_DECODE_FUEL / BYTE_FUEL || decode_fuel(body) > MAX_DECODE_FUEL { return .Err(.TooLarge) }
     match try std.json.decode_value_bytes(body, MAX_JSON_DEPTH) {
         .Ok(value) => .Ok(value),
         .Err(_) => .Err(.BadReply),

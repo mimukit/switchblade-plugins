@@ -174,7 +174,7 @@ Done when: three checklist items are added, two are checked and one is moved, an
 ## Open questions
 
 - (agent, Phase 1) Does `switchblade ext validate` accept an optional argument on a `schema = 2` command? The shared manifest parser and the launch code support it, but no test covers it. If not, leave the argument out.
-- (agent, Phase 4) What is the safe reply size? JSON decoding costs about 10 fuel units per byte, so 5,000,000 units allow less than 500 KB. Measure it with the conversion and the cache write included.
+- (agent, Phase 4) What is the safe reply size? JSON decoding costs about 50 fuel units per byte on task rows (measured 2026-12-31), so one event decodes less than 100 KB and a larger reply needs several events. Measure it with the conversion and the cache write included.
 
 ## Non-goals
 

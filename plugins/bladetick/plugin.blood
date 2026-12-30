@@ -110,6 +110,13 @@ pub fn add_pending(mut s: State, id: plugin.ReqId, work: Work) {
     s.pending.push(Pending { id, work: work.clone() })
 }
 
+/// Cancel every request, so that no reply for the current account can arrive later. Call it before the
+/// account changes or goes away. Work that a later screen tracks outside `pending` must also end here.
+pub fn drop_all_pending(mut s: State) needs { plugin.Http } {
+    for p in s.pending { plugin.Http.cancel(p.id) }
+    s.pending = []
+}
+
 /// Remove and return the work that waits for `id`.
 priv fn take_pending(mut s: State, id: plugin.ReqId) -> Option<Work> {
     let kept: Vec<Pending> = []

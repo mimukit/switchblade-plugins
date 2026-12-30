@@ -119,9 +119,10 @@ pub fn finish_token_check(
     mut s: State,
     offset_min: i64,
     result: Result<plugin.HttpResponse, plugin.Error>,
-) needs { plugin.Store, plugin.Secrets, plugin.Notify } {
+) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify } {
     match bladetick.api.read_list_count(result) {
         .Ok(count) => {
+            drop_all_pending(mut s)
             let saved = try accept_token(mut s, offset_min, count)
             drop_new_token()
             if saved is .Err(error) {
@@ -139,17 +140,29 @@ pub fn finish_token_check(
     }
 }
 
-/// Make the checked token the account token. The token is the last write, so a failed write before it
-/// leaves the old account in place.
+/// Make the checked token the account token. The token is the first write, so when it fails the old
+/// account is unchanged. When a later write fails, the old token goes back.
 priv fn accept_token(mut s: State, offset_min: i64, count: u64) needs { plugin.Store, plugin.Secrets } fails { plugin.Error } {
     let token = plugin.Secrets.get(NEW_TOKEN_KEY)? ?? fail plugin.Error { kind: .NotFound, detail: "The token is no longer stored. Enter it again." }
-    // The new token can belong to another account, so its cache starts empty.
-    plugin.Store.clear_prefix("cache/")?
-    save_offset(mut s, offset_min)?
-    save_list_count(mut s, count)?
+    let old_token = plugin.Secrets.get(bladetick.api.TOKEN_KEY)?
     plugin.Secrets.set(bladetick.api.TOKEN_KEY, token)?
+    if (try save_new_account(mut s, offset_min, count)) is .Err(error) {
+        let _ = match old_token {
+            .Some(old) => try plugin.Secrets.set(bladetick.api.TOKEN_KEY, old),
+            .None => try plugin.Secrets.delete(bladetick.api.TOKEN_KEY),
+        }
+        fail error.clone()
+    }
     s.account.has_token = true
     s.account.error = ""
+}
+
+priv fn save_new_account(mut s: State, offset_min: i64, count: u64) needs { plugin.Store } fails { plugin.Error } {
+    save_offset(mut s, offset_min)?
+    // The new token can belong to another account, so its cache starts empty.
+    plugin.Store.clear_prefix("cache/")?
+    s.account.list_count = .None
+    save_list_count(mut s, count)?
 }
 
 priv fn save_offset(mut s: State, offset_min: i64) needs { plugin.Store } fails { plugin.Error } {
@@ -182,8 +195,7 @@ pub fn finish_count(mut s: State, result: Result<plugin.HttpResponse, plugin.Err
 
 /// Delete the token, the offset and the whole cache, then show the sign-in form.
 pub fn sign_out(mut s: State) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify } {
-    for p in s.pending { plugin.Http.cancel(p.id) }
-    s.pending = []
+    drop_all_pending(mut s)
     let failure = (try delete_account()).err()
     load_account(mut s)
     if failure is .Some(error) {

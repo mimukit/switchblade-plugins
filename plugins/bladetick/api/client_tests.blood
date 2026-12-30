@@ -20,9 +20,10 @@ test "read_list_count names each failure" {
     assert read_list_count(timeout) == .Err(.Offline { detail: "timed out" })
 }
 
-test "decode_json refuses a body above the safe size" {
-    let big: Vec<u8> = Vec.filled<u8>(MAX_JSON_BYTES + 1, ' ')
-    big[0] = '['
-    big[MAX_JSON_BYTES] = ']'
-    assert decode_json(big) is .Err(.BadReply)
+test "decode_json limits the values and the bytes of a body" {
+    let blank: Vec<u8> = Vec.filled<u8>(MAX_DECODE_FUEL / BYTE_FUEL + 1, ' ')
+    assert decode_json(blank) == .Err(.TooLarge)
+    let nested: Vec<u8> = Vec.filled<u8>(4_000, '[')
+    assert decode_json(nested) == .Err(.TooLarge)
+    assert decode_json(std.bytes.of_str("[[[]]]")) is .Ok(_)
 }
