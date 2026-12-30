@@ -96,7 +96,7 @@ Rejected alternatives:
 - **A local Node server behind a thin plugin:** it reuses more code, but it needs a login item, a port and a second token.
 - **Wait for TypeScript plugins:** [issue 629](https://github.com/anomalyco/switchblade/issues/629) is an open proposal with no date.
 
-### Phase 1: toolchain and an empty plugin
+### Phase 1: toolchain and an empty plugin (#1)
 
 - Add `SWITCHBLADE_REF`, `scripts/setup.sh`, `scripts/build.sh`, `scripts/install.sh` and `scripts/test.sh`.
 - Add the plugin with a `tasks` command that draws one fixed row.
@@ -105,7 +105,7 @@ Rejected alternatives:
 
 Done when: on a fresh clone, setup, build and test pass in that order. After `scripts/install.sh bladetick`, Switchblade shows "Tasks" and opens the fixed row.
 
-### Phase 2: sign-in and the first request
+### Phase 2: sign-in and the first request (#1)
 
 - Build the Account screen: a masked token field and the UTC offset field.
 - Check the token with `GET /open/v1/project` and show the list count.
@@ -114,7 +114,7 @@ Done when: on a fresh clone, setup, build and test pass in that order. After `sc
 
 Done when: in the harness, a 200 fixture shows the list count, a 401 shows "Token rejected", and a new instance with the same stored secrets starts signed in. A harness test shows that the token is absent from the store and the log.
 
-### Phase 3: Add Task
+### Phase 3: Add Task (#1)
 
 - Adapt the date code and add the TickTick time format with the offset.
 - Port the quick-add grammar. Blood's standard library guide lists no regex support, so write it as a word scanner.
@@ -123,7 +123,7 @@ Done when: in the harness, a 200 fixture shows the list count, a 401 shows "Toke
 
 Done when: every case in `test/quickadd.test.ts` passes, except "plan the march", which has no date. In the harness, the example line in Context sends the correct `POST /open/v1/task` body, a failed reply keeps the text, and a second `⌘↵` on the same text sends nothing.
 
-### Phase 4: Tasks list, sync, complete and undo
+### Phase 4: Tasks list, sync, complete and undo (#1)
 
 - Sync the lists, then the tasks of each list with at most four requests in flight. Save each list as it arrives.
 - Draw the cache at once on open, then sync when it is older than 10 minutes.
@@ -142,7 +142,7 @@ Done when, all in the harness:
 - An instance closed during a write syncs that list at the next launch.
 - A reply above the safe size shows an error row and does not trap.
 
-### Live check, after Phase 4
+### Live check, after Phase 4 (#1)
 
 Attended: the owner signs in with a TickTick API token and creates the `bladetick test` list.
 
