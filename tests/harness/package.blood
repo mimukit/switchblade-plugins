@@ -1,0 +1,11 @@
+/// Runs a built plugin module in Switchblade's own plugin host and models the launcher around it.
+Package {
+    name: "harness"
+    caps: []
+    test_caps: [.Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "bwasm" }
+        Dep { name: "plugin" }
+        Dep { name: "plugin.host" }
+    ]
+}

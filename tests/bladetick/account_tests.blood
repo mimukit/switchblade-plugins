@@ -1,0 +1,267 @@
+namespace bladetick_harness
+
+priv const TOKEN: str = "tp_synthetic_token_123"
+priv const LISTS: str = "[{\"id\":\"p1\",\"name\":\"Home\"},{\"id\":\"p2\",\"name\":\"Work\"},{\"id\":\"p3\",\"name\":\"Garden\"}]"
+
+test "the manifest grants exactly the capabilities in the plan" {
+    provide { std.sys.Host } {
+        assert harness.manifest_grants(manifest()) == plugin.Grants {
+            http: ["api.ticktick.com"],
+            clipboard: .Write,
+            store: true,
+            secrets: true,
+            notify: true,
+            open_schemes: ["https://"],
+        }
+    }
+}
+
+test "launch, draw, close" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_signed_in()
+        assert l.trap == ""
+        assert l.event_fuel > 0 && l.view_fuel > 0
+        assert l.row_ids() == ["account"]
+        assert l.selected_id() == "account"
+        let _ = l.close()
+        assert l.view is .None
+    }
+}
+
+test "signed out, the tasks command asks for a masked token and a UTC offset" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open(harness.Disk.empty())
+        assert l.trap == ""
+        let .Form(form) = l.view else { assert false; return }
+        assert form.fields.len() == 2
+        assert form.fields[0] is .Secret { id, .. } && id == "token"
+        assert form.fields[1] is .Text { id, .. } && id == "offset"
+        assert !form.can_go_back
+        assert l.requests.is_empty()
+    }
+}
+
+test "a 200 reply signs in and shows the list count" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open(harness.Disk.empty())
+        l.submit([("token", " $TOKEN "), ("offset", "+6")])
+        assert l.requests.len() == 1
+        let r = l.requests[0].clone()
+        assert r.method == "GET"
+        assert r.url == "https://api.ticktick.com/open/v1/project"
+        assert r.header("Authorization") == "Bearer $TOKEN"
+        assert l.view is .Form(form) && form.loading
+        l.reply(r.id, 200, LISTS)
+        assert l.trap == ""
+        assert l.fact("Lists") == "3 lists"
+        assert l.fact("UTC offset") == "+06:00"
+        assert l.disk().secret("token") == .Some(TOKEN)
+        assert l.disk().secrets.len() == 1
+        l.press("escape")
+        assert l.row_ids() == ["account"]
+    }
+}
+
+test "a rejected token shows Token rejected and is not stored" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open(harness.Disk.empty())
+        l.submit([("token", TOKEN), ("offset", "-3:30")])
+        l.reply(l.requests[0].id, 401, "{\"error\":\"unauthorized\"}")
+        assert l.error().starts_with("Token rejected")
+        assert l.view is .Form(form) && !form.loading && form.fields[1] is .Text { value, .. } && value == "-3:30"
+        let disk = l.close()
+        assert disk.secrets.len() == 0
+        assert disk.store.len() == 0
+        assert open(disk).view is .Form(_)
+    }
+}
+
+test "a 429, a network failure, a server error and a bad body each show their own message" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open(harness.Disk.empty())
+        l.submit([("token", TOKEN), ("offset", "+06:00")])
+        l.reply(l.requests[0].id, 429, "")
+        assert l.error().contains("Wait one minute")
+        assert l.disk().secrets.len() == 0
+
+        l.submit([("token", TOKEN), ("offset", "+06:00")])
+        l.fail_request(l.requests[0].id, .Network, "no route")
+        assert l.error().contains("Could not reach TickTick (no route)")
+        assert l.disk().secrets.len() == 0
+
+        l.submit([("token", TOKEN), ("offset", "+06:00")])
+        l.reply(l.requests[0].id, 503, "")
+        assert l.error().contains("HTTP 503")
+        assert l.disk().secrets.len() == 0
+
+        l.submit([("token", TOKEN), ("offset", "+06:00")])
+        l.reply(l.requests[0].id, 200, "<html>Sign in to the network</html>")
+        assert l.error().contains("cannot read")
+        assert l.disk().secrets.len() == 0
+        assert l.view is .Form(_)
+    }
+}
+
+test "an interrupted check leaves the plugin signed out and deletes the token at the next launch" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let first = open(harness.Disk.empty())
+        first.submit([("token", TOKEN), ("offset", "+06:00")])
+        let disk = first.close()
+        assert disk.secret("token") is .None
+        let next = open(disk)
+        assert next.view is .Form(_)
+        assert next.disk().secrets.len() == 0
+    }
+}
+
+test "a missing token or a bad offset sends nothing" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open(harness.Disk.empty())
+        l.submit([("token", TOKEN), ("offset", "Asia/Dhaka")])
+        assert l.error().contains("+06:00, +6, -3:30")
+        l.submit([("token", ""), ("offset", "+06:00")])
+        assert l.error().contains("Enter the API token")
+        assert l.requests.is_empty()
+        assert l.disk().secrets.len() == 0
+    }
+}
+
+test "a second submit cancels the first check" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open(harness.Disk.empty())
+        l.submit([("token", "tp_wrong"), ("offset", "+06:00")])
+        l.submit([("token", TOKEN), ("offset", "+06:00")])
+        assert l.cancelled == 1
+        assert l.requests.len() == 1
+        assert l.requests[0].header("Authorization") == "Bearer $TOKEN"
+    }
+}
+
+test "a new instance with the same stored secrets starts signed in" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let first = open(harness.Disk.empty())
+        first.submit([("token", TOKEN), ("offset", "+05:30")])
+        first.reply(first.requests[0].id, 200, LISTS)
+        let next = open(first.close())
+        assert next.row_ids() == ["account"]
+        assert next.requests.is_empty()
+        next.press("cmd+shift+u")
+        assert next.fact("Lists") == "3 lists"
+        assert next.fact("UTC offset") == "+05:30"
+    }
+}
+
+test "the token is absent from the store and from the log" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open(harness.Disk.empty())
+        l.submit([("token", TOKEN), ("offset", "+06:00")])
+        l.reply(l.requests[0].id, 401, "")
+        assert !harness.kv_dump(l.disk().store).contains(TOKEN)
+        assert !l.log().contains(TOKEN)
+        l.submit([("token", TOKEN), ("offset", "+06:00")])
+        l.reply(l.requests[0].id, 200, LISTS)
+        l.press("cmd+r")
+        l.reply(l.requests[0].id, 200, LISTS)
+        assert harness.kv_dump(l.disk().store).contains("+06:00")
+        assert !harness.kv_dump(l.disk().store).contains(TOKEN)
+        assert !l.log().contains(TOKEN)
+        for toast in l.toasts { assert !toast.contains(TOKEN) }
+    }
+}
+
+test "cmd+shift+u opens Account with text in the search box, and Escape goes back to the list" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_signed_in()
+        l.type_text("bank")
+        l.press("cmd+shift+u")
+        assert l.fact("Lists") == "12 lists"
+        l.press("escape")
+        assert l.row_ids() == ["account"]
+        assert l.query == "bank"
+    }
+}
+
+test "cmd+r on Account counts the lists again and shows a rejected token" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_signed_in()
+        l.press("cmd+shift+u")
+        l.press("cmd+r")
+        assert l.requests[0].header("Authorization") == "Bearer $TOKEN"
+        l.reply(l.requests[0].id, 200, LISTS)
+        assert l.fact("Lists") == "3 lists"
+        l.press("cmd+r")
+        l.reply(l.requests[0].id, 401, "")
+        assert l.error().starts_with("Token rejected")
+        assert l.fact("Lists") == "3 lists"
+    }
+}
+
+test "a rejected new token keeps the current account" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_signed_in()
+        l.press("cmd+shift+u")
+        l.press("enter")
+        l.submit([("token", "tp_wrong"), ("offset", "+07:00")])
+        l.reply(l.requests[0].id, 401, "")
+        assert l.error().starts_with("Token rejected")
+        assert l.disk().secret("token") == .Some(TOKEN)
+        assert l.disk().secrets.len() == 1
+        l.press("escape")
+        assert l.fact("UTC offset") == "+06:00"
+    }
+}
+
+test "leaving the form during a check cancels it and deletes the new token" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_signed_in()
+        l.press("cmd+shift+u")
+        l.press("enter")
+        l.submit([("token", "tp_other"), ("offset", "+06:00")])
+        l.press("escape")
+        assert l.cancelled == 1
+        assert l.disk().secret("token") == .Some(TOKEN)
+        assert l.disk().secrets.len() == 1
+        assert l.fact("Lists") == "12 lists"
+    }
+}
+
+test "an empty token on the form changes only the offset" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_signed_in()
+        l.press("cmd+shift+u")
+        l.press("enter")
+        l.submit([("token", ""), ("offset", "+0545")])
+        assert l.requests.is_empty()
+        assert l.fact("UTC offset") == "+05:45"
+        assert open(l.close()).row_ids() == ["account"]
+    }
+}
+
+test "a token without an offset asks for the offset" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open(harness.Disk.of([], [("token", TOKEN)]))
+        assert l.view is .Form(_)
+        l.submit([("token", ""), ("offset", "+06:00")])
+        assert l.fact("UTC offset") == "+06:00"
+    }
+}
+
+test "sign-out asks first, then deletes the token, the offset and the whole cache" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_signed_in()
+        l.press("cmd+shift+u")
+        l.press("cmd+r")
+        l.menu("sign-out")
+        assert l.confirm.contains("Sign out of TickTick?")
+        l.press("escape")
+        assert l.disk().secret("token") == .Some(TOKEN)
+        l.menu("sign-out")
+        l.press("enter")
+        assert l.view is .Form(form) && !form.can_go_back
+        assert l.requests.is_empty()
+        let disk = l.close()
+        assert disk.secrets.len() == 0
+        assert disk.store.len() == 0
+        assert open(disk).view is .Form(_)
+    }
+}

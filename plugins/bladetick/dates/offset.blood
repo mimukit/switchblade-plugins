@@ -1,0 +1,58 @@
+/// The fixed UTC offset that the user types on the Account form.
+namespace bladetick.dates
+
+priv const MAX_EAST_MIN: i64 = 14 * 60
+priv const MAX_WEST_MIN: i64 = 12 * 60
+
+/// Read `+06:00`, `+6`, `-3:30` or `+0530` as minutes east of UTC. The sign is required.
+pub fn parse_offset(text: str) -> Option<i64> {
+    let t = std.text.trim(text)
+    if t.len() < 2 { return .None }
+    let sign = t.byte(0)
+    if sign != '+' && sign != '-' { return .None }
+    let hours: i64 = 0
+    let minutes: i64 = 0
+    let body: str = t[1..t.len()].clone()
+    let parts = body.split(":")
+    if parts.len() == 2 {
+        if parts[0].len() > 2 || parts[1].len() != 2 { return .None }
+        hours = digits(parts[0]) ?? return .None
+        minutes = digits(parts[1]) ?? return .None
+    } else if parts.len() == 1 && body.len() <= 2 {
+        hours = digits(body) ?? return .None
+    } else if parts.len() == 1 && body.len() == 4 {
+        let both = digits(body) ?? return .None
+        hours = both / 100
+        minutes = both % 100
+    } else {
+        return .None
+    }
+    if minutes > 59 { return .None }
+    let total = hours * 60 + minutes
+    let limit = if sign == '-' { MAX_WEST_MIN } else { MAX_EAST_MIN }
+    if total > limit { return .None }
+    .Some(if sign == '-' { 0 - total } else { total })
+}
+
+/// Write minutes east of UTC as `+06:00`.
+pub fn format_offset(minutes: i64) -> str {
+    let sign = if minutes < 0 { "-" } else { "+" }
+    let total = if minutes < 0 { 0 - minutes } else { minutes }
+    "$sign${two_digits(total / 60)}:${two_digits(total % 60)}"
+}
+
+priv fn two_digits(value: i64) -> str {
+    if value < 10 { "0$value" } else { "$value" }
+}
+
+/// The value of a text that holds only ASCII digits, and at least one.
+priv fn digits(text: str) -> Option<i64> {
+    if text.is_empty() { return .None }
+    let out: i64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        out = out * 10 + (b - '0').to_i64()
+    }
+    .Some(out)
+}

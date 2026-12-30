@@ -1,0 +1,45 @@
+/// Reads the parts of `switchblade.toml` that a test needs.
+namespace harness
+
+/// The text after `key =` on the first line that sets `key`, or "".
+pub fn manifest_value(toml: str, key: str) -> str {
+    for line in toml.split("\n") {
+        let at = (try line.find("=")).ok() ?? continue
+        if std.text.trim(line[0..at]) == key { return std.text.trim(line[(at + 1)..line.len()]) }
+    }
+    ""
+}
+
+/// The quoted strings in a TOML value.
+pub fn quoted(value: str) -> Vec<str> {
+    let parts = value.split("\"")
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i < parts.len() {
+        out.push(parts[i].clone())
+        i += 2
+    }
+    out
+}
+
+/// The capabilities that Switchblade grants to a plugin with this manifest.
+pub fn manifest_grants(toml: str) -> plugin.Grants {
+    plugin.Grants {
+        http: quoted(manifest_value(toml, "http")),
+        clipboard: match manifest_value(toml, "clipboard") {
+            "\"write\"" => .Write,
+            "\"read_write\"" => .ReadWrite,
+            _ => .None,
+        },
+        store: manifest_value(toml, "store") == "true",
+        secrets: manifest_value(toml, "secrets") == "true",
+        notify: manifest_value(toml, "notify") == "true",
+        open_schemes: quoted(manifest_value(toml, "open")),
+        selection: manifest_value(toml, "selection") == "true",
+        sensitive: manifest_value(toml, "sensitive") == "true",
+        memory_mb: match (try std.num.parse_u64(manifest_value(toml, "memory_mb"))).ok() {
+            .Some(mb) => mb.to_u32(),
+            .None => 16,
+        },
+    }
+}

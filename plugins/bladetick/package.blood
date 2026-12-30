@@ -1,0 +1,6 @@
+/// TickTick tasks plugin for Switchblade.
+Package {
+    name: "bladetick"
+    caps: []
+    deps: [Dep { name: "plugin" }]
+}

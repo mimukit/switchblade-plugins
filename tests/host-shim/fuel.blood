@@ -1,0 +1,8 @@
+/// Added to a staged copy of `libs/plugin-host` by scripts/test.sh, because the host keeps the fuel
+/// counter private.
+namespace plugin.host
+
+/// Fuel that the last event or view did not use.
+pub fn PluginInstance.fuel_left(inst: PluginInstance) -> u64 {
+    inst.store.get_fuel()
+}

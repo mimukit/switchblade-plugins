@@ -1,0 +1,20 @@
+/// Starts the built bladetick module with synthetic data.
+namespace bladetick_harness
+
+pub fn manifest() -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text("plugins/bladetick/switchblade.toml")).ok() ?? ""
+}
+
+/// Start the tasks command with this disk state.
+pub fn open(disk: harness.Disk) -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
+    let wasm: Vec<u8> = (try std.sys.Fs.read("plugins/bladetick/plugin.wasm")).ok() ?? []
+    harness.launch(wasm, manifest(), disk: disk.clone())
+}
+
+/// Start the tasks command signed in, with 12 cached lists.
+pub fn open_signed_in() -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
+    open(harness.Disk.of(
+        [("account/offset", "+06:00"), ("cache/list_count", "12"), ("cache/list/p1", "[]")],
+        [("token", "tp_synthetic_token_123")],
+    ))
+}

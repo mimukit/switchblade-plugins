@@ -1,0 +1,97 @@
+/// Requests to the official TickTick Open API (`/open/v1`) and the messages for a failed one.
+namespace bladetick.api
+
+pub const API_BASE: str = "https://api.ticktick.com"
+/// The key in `plugin.Secrets` of the token that TickTick has accepted.
+pub const TOKEN_KEY: str = "token"
+
+/// JSON decoding costs about 10 fuel per byte, and an event may use 5,000,000.
+priv const MAX_JSON_BYTES: u64 = 200_000
+priv const MAX_JSON_DEPTH: u64 = 32
+
+/// Why a request to TickTick failed.
+@derive(Eq)
+pub enum ApiError {
+    /// TickTick does not accept the token (401 or 403).
+    Rejected
+    /// Too many requests (429).
+    Limited
+    /// No reply arrived.
+    Offline { detail: str }
+    /// Any other HTTP status.
+    Status { code: u16 }
+    /// The reply is not the JSON that the endpoint documents, or it is too large.
+    BadReply
+}
+
+pub fn ApiError.message(error: ApiError) -> str {
+    match error {
+        .Rejected => "Token rejected. Create a new API token in TickTick and enter it here.",
+        .Limited => "TickTick has too many requests from this account. Wait one minute, then try again.",
+        .Offline { detail } => if detail.is_empty() {
+            "Could not reach TickTick. Check the network, then try again."
+        } else {
+            "Could not reach TickTick ($detail). Check the network, then try again."
+        },
+        .Status { code } => "TickTick returned HTTP $code. Try again later.",
+        .BadReply => "TickTick sent a reply that this plugin cannot read. Try again later.",
+    }
+}
+
+/// Send a request that the host signs with the secret under `secret_key`.
+pub fn send(method: str, path: str, body: Vec<u8>, secret_key: str) -> plugin.ReqId needs { plugin.Http } fails { plugin.Error } {
+    let headers: Vec<plugin.Header> = [plugin.Header { name: "Accept", value: "application/json" }]
+    if !body.is_empty() {
+        headers.push(plugin.Header { name: "Content-Type", value: "application/json" })
+    }
+    plugin.Http.send(plugin.HttpRequest {
+        method: method.clone(),
+        url: "$API_BASE$path",
+        headers,
+        body: body.clone(),
+        secret_header: "Authorization",
+        secret_prefix: "Bearer ",
+        secret_key: secret_key.clone(),
+    })?
+}
+
+/// Return the body of a 2xx reply, or the reason that there is none.
+pub fn read_reply(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<Vec<u8>, ApiError> {
+    match result {
+        .Err(error) => .Err(.Offline { detail: error.detail.clone() }),
+        .Ok(response) => {
+            let code = response.status
+            if code >= 200 && code < 300 {
+                .Ok(response.body.clone())
+            } else if code == 401 || code == 403 {
+                .Err(.Rejected)
+            } else if code == 429 {
+                .Err(.Limited)
+            } else {
+                .Err(.Status { code })
+            }
+        },
+    }
+}
+
+/// Decode a reply body. A body above the safe size fails before the decoder can run out of fuel.
+pub fn decode_json(body: Vec<u8>) -> Result<std.json.Value, ApiError> {
+    if body.len() > MAX_JSON_BYTES { return .Err(.BadReply) }
+    match try std.json.decode_value_bytes(body, MAX_JSON_DEPTH) {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err(.BadReply),
+    }
+}
+
+/// The number of lists in the reply to `GET /open/v1/project`.
+pub fn read_list_count(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<u64, ApiError> {
+    let body = match read_reply(result) {
+        .Ok(bytes) => bytes,
+        .Err(error) => return .Err(error),
+    }
+    match decode_json(body) {
+        .Ok(std.json.Value.List { items }) => .Ok(items.len()),
+        .Ok(_) => .Err(.BadReply),
+        .Err(error) => .Err(error),
+    }
+}

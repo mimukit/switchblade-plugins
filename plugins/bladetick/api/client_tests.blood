@@ -1,0 +1,28 @@
+namespace bladetick.api
+
+priv fn reply(status: u16, body: str) -> Result<plugin.HttpResponse, plugin.Error> {
+    .Ok(plugin.HttpResponse { status, body: std.bytes.of_str(body) })
+}
+
+test "read_list_count counts the lists of a 2xx reply" {
+    assert read_list_count(reply(200, "[]")) == .Ok(0)
+    assert read_list_count(reply(200, "[{\"id\":\"p1\",\"name\":\"Home\"},{\"id\":\"p2\",\"name\":\"Work\"}]")) == .Ok(2)
+}
+
+test "read_list_count names each failure" {
+    assert read_list_count(reply(401, "")) == .Err(.Rejected)
+    assert read_list_count(reply(403, "")) == .Err(.Rejected)
+    assert read_list_count(reply(429, "")) == .Err(.Limited)
+    assert read_list_count(reply(500, "")) == .Err(.Status { code: 500 })
+    assert read_list_count(reply(200, "<html>")) == .Err(.BadReply)
+    assert read_list_count(reply(200, "{\"error\":\"x\"}")) == .Err(.BadReply)
+    let timeout: Result<plugin.HttpResponse, plugin.Error> = .Err(plugin.Error { kind: .Timeout, detail: "timed out" })
+    assert read_list_count(timeout) == .Err(.Offline { detail: "timed out" })
+}
+
+test "decode_json refuses a body above the safe size" {
+    let big: Vec<u8> = Vec.filled<u8>(MAX_JSON_BYTES + 1, ' ')
+    big[0] = '['
+    big[MAX_JSON_BYTES] = ']'
+    assert decode_json(big) is .Err(.BadReply)
+}

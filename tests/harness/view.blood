@@ -1,0 +1,87 @@
+/// Reads a rendered `plugin.View` the way that the launcher does.
+namespace harness
+
+/// The rows of a list in drawing order. Other views have none.
+pub fn view_rows(view: plugin.View) -> Vec<plugin.ListItem> {
+    let out: Vec<plugin.ListItem> = []
+    if view is .List(list) {
+        for section in list.sections {
+            for item in section.items { out.push(item.clone()) }
+        }
+    }
+    out
+}
+
+/// The actions of the view itself, which the host sends with an empty item ID.
+pub fn view_actions(view: plugin.View) -> Vec<plugin.Action> {
+    match view {
+        .List(v) => v.actions.clone(),
+        .Grid(v) => v.actions.clone(),
+        .Detail(v) => v.actions.clone(),
+        .Form(v) => v.actions.clone(),
+        _ => [],
+    }
+}
+
+pub fn view_can_go_back(view: plugin.View) -> bool {
+    match view {
+        .List(v) => v.can_go_back,
+        .Grid(v) => v.can_go_back,
+        .Detail(v) => v.can_go_back,
+        .Form(v) => v.can_go_back,
+        _ => false,
+    }
+}
+
+/// The error banner of the view, and the errors of its form fields.
+pub fn view_error(view: plugin.View) -> str {
+    match view {
+        .List(v) => v.error.clone(),
+        .Grid(v) => v.error.clone(),
+        .Detail(v) => v.error.clone(),
+        .Form(v) => {
+            let out = v.error.clone()
+            for field in v.fields {
+                match field {
+                    .Text { error, .. } | .Secret { error, .. } | .TextArea { error, .. } | .Checkbox { error, .. } | .Dropdown { error, .. } => {
+                        if !error.is_empty() { out.push("\n$error") }
+                    },
+                }
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+/// The row that the launcher selects after a redraw. An explicit `selected` wins, then the ID that was
+/// selected before, then the old position.
+pub fn selection_after_redraw(view: plugin.View, old_index: u64, old_id: str) -> u64 {
+    let rows = view_rows(view)
+    if rows.is_empty() { return 0 }
+    let explicit: str = match view { .List(v) => v.selected.clone() ?? "", _ => "" }
+    let want = if explicit.is_empty() { old_id.clone() } else { explicit }
+    for i in 0..rows.len() {
+        if !want.is_empty() && rows[i].id == want { return i }
+    }
+    if old_index < rows.len() { old_index } else { rows.len() - 1 }
+}
+
+/// Write a shortcut with its modifiers in one order, so `shift+cmd+u` equals `cmd+shift+u`.
+pub fn normal_chord(text: str) -> str {
+    let mods: Vec<str> = []
+    let key: str = ""
+    for part in std.text.lower(text).split("+") {
+        match part {
+            "cmd" | "primary" | "command" => mods.push("cmd"),
+            "alt" | "option" | "opt" => mods.push("alt"),
+            "ctrl" | "control" => mods.push("ctrl"),
+            "shift" => mods.push("shift"),
+            "return" => key = "enter",
+            _ => key = part.clone(),
+        }
+    }
+    mods.sort()
+    mods.push(key)
+    std.text.join(mods, "+")
+}

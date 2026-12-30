@@ -1,0 +1,22 @@
+schema = 2
+abi = 1
+slug = "bladetick"
+title = "TickTick"
+version = "0.1.0"
+icon = "checkmark.circle"
+tint = "blue"
+wasm = "plugin.wasm"
+
+[capabilities]
+http = ["api.ticktick.com"]
+clipboard = "write"
+store = true
+secrets = true
+notify = true
+open = ["https://"]
+
+[[commands]]
+name = "tasks"
+title = "Tasks"
+mode = "view"
+keywords = ["ticktick", "todo", "task"]

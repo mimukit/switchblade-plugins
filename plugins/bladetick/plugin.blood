@@ -1,0 +1,122 @@
+/// TickTick tasks for Switchblade: the state machine, its events and its screens.
+///
+/// The Switchblade builder finds `init`, `on` and `draw` by name in every source file, so no other
+/// file may declare a `pub fn` with one of those names, or with the name `run` or `search`.
+namespace bladetick
+
+/// One screen on the navigation stack.
+@derive(Eq, Copy)
+pub enum Screen {
+    Tasks
+    Account
+    SignIn
+}
+
+/// The work that waits for an HTTP reply.
+@derive(Eq)
+pub enum Work {
+    /// Accept or reject the token under `NEW_TOKEN_KEY`. `offset_min` is saved with it.
+    CheckToken { offset_min: i64 }
+    /// Count the lists again for the Account screen.
+    CountLists
+}
+
+pub struct Pending {
+    pub id: plugin.ReqId
+    pub work: Work
+}
+
+pub struct State {
+    /// The text in the search box. It stays in the box while a screen without one is open.
+    pub query: str = ""
+    /// The row that Switchblade shows as selected. `draw` sets it on each list.
+    pub selected: str = ""
+    /// The open screens. The last one is drawn, and the first one is the root of the command.
+    pub screens: Vec<Screen> = []
+    pub pending: Vec<Pending> = []
+    pub account: Account = Account {}
+    pub form: SignInForm = SignInForm {}
+}
+
+pub fn init(ctx: plugin.InitContext) -> State needs { plugin.Store, plugin.Secrets } {
+    let s = State { screens: [root_screen(ctx.trigger)], selected: ACCOUNT_ROW }
+    load_account(mut s)
+    if !s.account.is_ready() { open_sign_in(mut s) }
+    s
+}
+
+priv fn root_screen(_trigger: plugin.Trigger) -> Screen {
+    .Tasks
+}
+
+pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify } {
+    match ev {
+        .Query { text, .. } => {
+            s.query = text.clone()
+            // Switchblade moves to the first row after typing and sends no Select event.
+            s.selected = ACCOUNT_ROW
+        },
+        .Select { id } => s.selected = id.clone(),
+        .Action { id, .. } => match id {
+            "account" => open_account(mut s),
+            "edit-account" => open_sign_in(mut s),
+            "sign-out" => sign_out(mut s),
+            _ => (),
+        },
+        .Submit { fields } => if top_screen(s) is .SignIn { submit_sign_in(mut s, fields) },
+        .Back => go_back(mut s),
+        .Refresh { .. } => if top_screen(s) is .Account { count_lists(mut s) },
+        .HttpDone { id, result } => {
+            let work = take_pending(mut s, id) ?? return
+            match work {
+                .CheckToken { offset_min } => finish_token_check(mut s, offset_min, result),
+                .CountLists => finish_count(mut s, result),
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn draw(s: State) -> plugin.View {
+    match top_screen(s) {
+        .Tasks => tasks_view(s),
+        .Account => account_view(s),
+        .SignIn => sign_in_view(s),
+    }
+}
+
+pub fn top_screen(s: State) -> Screen {
+    if s.screens.is_empty() { .Tasks } else { s.screens[s.screens.len() - 1] }
+}
+
+/// Show `screen` above the current one, unless it is already on top.
+pub fn push_screen(mut s: State, screen: Screen) {
+    if top_screen(s) != screen { s.screens.push(screen) }
+}
+
+/// Close every screen above the root, then show `screen` when it is not the root.
+pub fn show_above_root(mut s: State, screen: Screen) {
+    let root = s.screens[0]
+    s.screens = [root]
+    push_screen(mut s, screen)
+}
+
+priv fn go_back(mut s: State) needs { plugin.Http, plugin.Secrets } {
+    if top_screen(s) is .SignIn { cancel_token_check(mut s) }
+    if s.screens.len() > 1 { let _ = try s.screens.pop() }
+}
+
+pub fn add_pending(mut s: State, id: plugin.ReqId, work: Work) {
+    s.pending.push(Pending { id, work: work.clone() })
+}
+
+/// Remove and return the work that waits for `id`.
+priv fn take_pending(mut s: State, id: plugin.ReqId) -> Option<Work> {
+    let kept: Vec<Pending> = []
+    let found: Option<Work> = .None
+    for p in s.pending {
+        if p.id == id { found = .Some(p.work.clone()) } else { kept.push(p.clone()) }
+    }
+    s.pending = move kept
+    found
+}

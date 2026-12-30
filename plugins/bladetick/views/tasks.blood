@@ -1,0 +1,18 @@
+/// The task list. It is one fixed row until the sync exists.
+namespace bladetick
+
+pub const ACCOUNT_ROW: str = "account"
+
+priv fn tasks_view(s: State) -> plugin.View {
+    let open = plugin.action("account", "Open Account", icon: "person.crop.circle", shortcut: "cmd+shift+u")
+    plugin.list(
+        placeholder: "Filter tasks…",
+        selected: .Some(s.selected.clone()),
+        items: [plugin.item(ACCOUNT_ROW, "Signed in to TickTick",
+            subtitle: list_count_text(s.account),
+            icon: "checkmark.circle",
+            tint: "green",
+            actions: [open.clone()])],
+        actions: [open.clone()],
+    )
+}
