@@ -1,0 +1,14 @@
+# Blood and WebAssembly build output
+*.wasm
+.blood/
+.build/
+.toolchain/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+.DS_Store
+*.log
+.afkkit/
