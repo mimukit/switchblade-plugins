@@ -4,12 +4,19 @@ namespace bladetick
 pub const PREVIEW_ROW: str = "preview"
 priv const TAGS_PATH: str = "/open/v1/tag"
 priv const TASK_PATH: str = "/open/v1/task"
-/// The limits of a line that can be read in one event. A word costs up to 4,000 fuel and a byte up to
-/// 300. 2,000 characters of normal text have about 350 words.
-priv const MAX_LINE_BYTES: u64 = 8_000
-priv const MAX_LINE_WORDS: u64 = 700
+/// The limits of a line that can be read in one event.
+priv const MAX_LINE_BYTES: u64 = 6_000
+priv const MAX_LINE_WORDS: u64 = 300
+/// The most fuel that reading a line takes for each byte and each word, with the work after it.
+priv const READ_BYTE_FUEL: u64 = 300
+priv const READ_WORD_FUEL: u64 = 4_000
+priv const READ_BASE_FUEL: u64 = 1_000_000
+/// The fuel that stays free while `refresh_add` prepares the list names.
+priv const NAMES_FREE_FUEL: u64 = 1_000_000
 priv const TOO_LONG: str = "The text is too long for one task"
 priv const MAX_SUGGESTIONS: u64 = 8
+/// The most text in the suggestions, and in the failed rows. Each of these rows carries a whole line.
+priv const MAX_ROWS_BYTES: u64 = 9_000
 priv const MAYBE_ADDED: str = "The task may have been added. Look in TickTick before you add it again."
 
 /// A row that completes the `~list` or `#tag` at the end of the line.
@@ -18,6 +25,16 @@ pub struct Suggestion {
     pub title: str
     /// The whole line with the token complete.
     pub line: str
+    /// The list of the row, for a list.
+    pub pick: Option<Pick> = .None
+}
+
+/// The list that the user has chosen by its row. Two lists can have the same name, so the ID counts
+/// while the line still has the name.
+@derive(Eq)
+pub struct Pick {
+    pub name: str
+    pub id: str
 }
 
 @derive(Eq)
@@ -25,6 +42,19 @@ pub struct ReadFrom {
     pub line: str
     pub now: i64
     pub keep_dates: bool
+}
+
+/// A task that was sent. When it fails and its text is no longer in the search box, it gets a row.
+pub struct SentAdd {
+    pub row: str
+    pub title: str
+    /// The text of the search box at that time.
+    pub typed: str
+    /// The line that was read. A suggestion row reads the line that it completes.
+    pub from: ReadFrom
+    pub pick: Option<Pick>
+    /// Why it failed, or "".
+    pub reason: str = ""
 }
 
 pub struct AddScreen {
@@ -35,6 +65,17 @@ pub struct AddScreen {
     /// The title of the task that this line has already added, or "". The next add waits for a new line.
     pub added_title: str = ""
     pub error: str = ""
+    pub pick: Option<Pick> = .None
+    /// The selected row before the text changed, or "". Tab may have completed it.
+    pub tab_row: str = ""
+    /// The task that waits for its reply.
+    pub sent: Option<SentAdd> = .None
+    pub failed: Vec<SentAdd> = []
+    pub failed_count: u64 = 0
+    /// The names of `State.lists` for a match, and the `synced_ms` of those lists. Many long names
+    /// take more than one event.
+    pub names: Vec<bladetick.parse.ListName> = []
+    pub names_ms: i64 = 0
 
     // `refresh_add` works out the rest from the line, the clock and the lists.
     pub draft: bladetick.parse.Draft = bladetick.parse.Draft {}
@@ -44,6 +85,10 @@ pub struct AddScreen {
     pub suggestions: Vec<Suggestion> = []
     pub today: i64 = 0
     pub too_long: bool = false
+    /// The event had too little fuel left to read the line. The next `Continue` event reads it.
+    pub is_waiting: bool = false
+    /// `submit_add` has just refreshed the screen, so the refresh after this event has nothing to do.
+    pub is_fresh: bool = false
 }
 
 priv fn add_line(s: State) -> str {
@@ -52,15 +97,21 @@ priv fn add_line(s: State) -> str {
 
 /// Show Add Task above the task list. The filter text stays in the search box, so it is the first draft.
 /// Text of a task that is already added is not a new draft.
-pub fn push_add(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
-    s.add = AddScreen { added_title: if has_left_text(s) { s.tasks.left_title.clone() } else { "" } }
+pub fn push_add(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, std.sys.Clock } {
+    // A task that is on its way, or that failed, stays.
+    s.add = AddScreen {
+        added_title: if has_left_text(s) { s.tasks.left_title.clone() } else { "" },
+        sent: s.add.sent.clone(),
+        failed: s.add.failed.clone(),
+        failed_count: s.add.failed_count,
+    }
     s.selected = PREVIEW_ROW
     push_screen(mut s, .Add)
     open_add(mut s)
 }
 
 /// Show the cached lists and tags, and get new ones when they are old.
-pub fn open_add(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
+pub fn open_add(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, std.sys.Clock } {
     s.lists = bladetick.store.load_lists()
     update_lists(mut s)
     refresh_add(mut s)
@@ -76,11 +127,22 @@ priv fn clock_ms() -> i64 needs { std.sys.Clock } {
 }
 
 /// Work out the draft, its list and the suggestions. It runs after each event on this screen.
-pub fn refresh_add(mut s: State) needs { std.sys.Clock } {
+pub fn refresh_add(mut s: State) needs { plugin.Budget, std.sys.Clock } {
+    if std.mem.replace(mut s.add.is_fresh, false) { return }
+    s.add.is_waiting = false
+    if s.add.names_ms != s.lists.synced_ms || s.add.names.len() > s.lists.lists.len() {
+        s.add.names = []
+        s.add.names_ms = s.lists.synced_ms
+    }
+    while s.add.names.len() < s.lists.lists.len() {
+        if !has_fuel(mut s, NAMES_FREE_FUEL) { return }
+        s.add.names.push(bladetick.parse.ListName.of(s.lists.lists[s.add.names.len()]))
+    }
     let now = bladetick.dates.local_minute(clock_ms(), s.account.offset_min ?? 0)
     let line = add_line(s)
     s.add.today = bladetick.dates.day_of(now)
-    s.add.suggestions = []
+    let old_rows = std.mem.replace(mut s.add.suggestions, [])
+    let tab_row = std.mem.replace(mut s.add.tab_row, "")
     s.add.too_long = is_too_long(line)
     if s.add.too_long {
         s.add.draft = bladetick.parse.Draft {}
@@ -88,49 +150,134 @@ pub fn refresh_add(mut s: State) needs { std.sys.Clock } {
         s.add.list = .None
         return
     }
-    s.add.suggestions = suggestions_for(line, s.lists)
+    take_back_failed(mut s, line)
+    let tabbed = tabbed_pick(old_rows, tab_row, line)
+    if tabbed is .Some(_) { s.add.pick = tabbed }
+    s.add.suggestions = suggestions_for(s, line)
     // A selected suggestion previews the line that it completes.
     let row_line = line.clone()
+    let row_pick = s.add.pick.clone()
     let known = false
     for row in s.add.suggestions {
-        if row.id == s.selected { row_line = row.line.clone(); known = true }
+        if row.id != s.selected { continue }
+        row_line = row.line.clone()
+        if row.pick is .Some(_) { row_pick = row.pick.clone() }
+        known = true
     }
-    if !known { s.selected = PREVIEW_ROW }
+    for f in s.add.failed { if f.row == s.selected { known = true } }
+    if !known {
+        s.selected = if !s.add.failed.is_empty() && std.text.trim(line).is_empty() { s.add.failed[0].row.clone() } else { PREVIEW_ROW }
+    }
     let from: Option<ReadFrom> = .Some(ReadFrom { line: row_line.clone(), now, keep_dates: s.add.keep_dates })
     if s.add.read_from != from {
+        if !has_fuel(mut s, read_fuel(row_line)) { return }
         s.add.draft = bladetick.parse.parse_quick_add(row_line, now, s.add.keep_dates)
         s.add.read_from = from
     }
-    s.add.list = bladetick.parse.resolve_list(s.add.draft.list_query, s.lists.lists)
+    if row_line == line && s.add.pick is .Some(pick) && pick.name != s.add.draft.list_query { s.add.pick = .None }
+    s.add.list = find_list(s, s.add.draft.list_query, row_pick)
 }
 
-priv fn suggestions_for(line: str, cache: bladetick.store.ListCache) -> Vec<Suggestion> {
+/// False when this event has less fuel left than `need`, because a reply can use most of it. The next
+/// `Continue` event refreshes the screen again.
+priv fn has_fuel(mut s: State, need: u64) -> bool needs { plugin.Budget } {
+    if plugin.Budget.remaining() >= need { return true }
+    s.add.is_waiting = true
+    plugin.Budget.yield_now()
+    false
+}
+
+priv fn read_fuel(line: str) -> u64 {
+    READ_BASE_FUEL + line.len() * READ_BYTE_FUEL + word_count(line) * READ_WORD_FUEL
+}
+
+/// The list of the suggestion that Tab has put into the line. Tab on another row takes the first one.
+priv fn tabbed_pick(rows: Vec<Suggestion>, tab_row: str, line: str) -> Option<Pick> {
+    let found: Option<Pick> = .None
+    if tab_row.is_empty() { return found }
+    for row in rows {
+        if row.line != line { continue }
+        if row.id == tab_row { return row.pick.clone() }
+        if found is .None { found = row.pick.clone() }
+    }
+    found
+}
+
+/// The chosen list while the line still names it, or else the list with the closest name.
+priv fn find_list(s: State, query: str, pick: Option<Pick>) -> Option<bladetick.store.TickList> {
+    if pick is .Some(chosen) && chosen.name == query && !query.is_empty() {
+        if chosen.id == bladetick.store.INBOX_ID { return .Some(bladetick.store.inbox()) }
+        for list in s.lists.lists { if list.id == chosen.id && !list.closed { return .Some(list.clone()) } }
+    }
+    bladetick.parse.resolve_list(query, s.lists.lists, s.add.names)
+}
+
+/// When the line of a failed add is back in the search box, its row is no longer needed.
+priv fn take_back_failed(mut s: State, line: str) {
+    for i in 0..s.add.failed.len() {
+        if s.add.failed[i].from.line != line { continue }
+        let f = take_failed(mut s, i)
+        s.add.keep_dates = f.from.keep_dates
+        s.add.pick = f.pick.clone()
+        s.add.error = f.reason.clone()
+        return
+    }
+}
+
+priv fn take_failed(mut s: State, at: u64) -> SentAdd {
+    let taken = s.add.failed[at].clone()
+    let kept: Vec<SentAdd> = []
+    for i in 0..s.add.failed.len() { if i != at { kept.push(s.add.failed[i].clone()) } }
+    s.add.failed = move kept
+    taken
+}
+
+priv fn suggestions_for(s: State, line: str) -> Vec<Suggestion> {
     let out: Vec<Suggestion> = []
+    let bytes: u64 = 0
     match bladetick.parse.trailing_token(line) {
         .None => (),
         .List { at, query } => {
-            let lists: Vec<bladetick.store.TickList> = [bladetick.store.inbox()]
-            for list in cache.lists { lists.push(list.clone()) }
-            for list in lists {
+            let inbox = bladetick.store.inbox()
+            if "inbox".contains(query) { out.push(list_suggestion(inbox, line[0..at].clone())) }
+            for i in 0..s.add.names.len() {
                 if out.len() == MAX_SUGGESTIONS { break }
-                if list.closed || !std.text.lower(list.name).contains(query) || list.name.contains("\"") { continue }
-                let token = bladetick.parse.list_token(list.name)
-                out.push(Suggestion { id: "list:${list.id}", title: "~${list.name}", line: "${line[0..at]}$token " })
+                let list = s.lists.lists[i]
+                if list.closed || !s.add.names[i].low.contains(query) || at + list.name.len() > MAX_LINE_BYTES { continue }
+                let row = list_suggestion(list, line[0..at].clone())
+                bytes += row.line.len()
+                if bytes > MAX_ROWS_BYTES && !out.is_empty() { break }
+                out.push(row)
             }
         },
-        .Tag { at, query } => for tag in cache.tags {
+        .Tag { at, query } => for tag in s.lists.tags {
             if out.len() == MAX_SUGGESTIONS { break }
-            if std.text.lower(tag).contains(query) {
-                out.push(Suggestion { id: "tag:$tag", title: "#$tag", line: "${line[0..at]}#$tag " })
+            if std.text.lower(tag).contains(query) && at + tag.len() <= MAX_LINE_BYTES {
+                let completed = "${line[0..at]}#$tag "
+                bytes += completed.len()
+                if bytes > MAX_ROWS_BYTES && !out.is_empty() { break }
+                out.push(Suggestion { id: "tag:$tag", title: "#$tag", line: completed })
             }
         },
     }
     out
 }
 
+priv fn list_suggestion(list: bladetick.store.TickList, before: str) -> Suggestion {
+    Suggestion {
+        id: "list:${list.id}",
+        title: "~${list.name}",
+        line: "$before${bladetick.parse.list_token(list.name)} ",
+        pick: .Some(Pick { name: std.text.trim(list.name), id: list.id.clone() }),
+    }
+}
+
 /// Take new search text. Call it before the text goes into the state.
 pub fn change_line(mut s: State) {
     s.add.error = ""
+    s.add.tab_row = s.selected.clone()
+    // The date switch belongs to the text that is on its way.
+    if shows_sent_line(s) { s.add.keep_dates = false }
     if s.add.added_title.is_empty() { return }
     // The argument is added, so an empty search box must not bring it back.
     if s.query.is_empty() { s.add.argument = "" }
@@ -140,52 +287,105 @@ pub fn change_line(mut s: State) {
 // --- Create ---
 
 /// Create the task of the row `row_id`. With `keep_open` the window stays open after the reply.
-pub fn submit_add(mut s: State, row_id: str, keep_open: bool) needs { plugin.Http, plugin.Store, std.sys.Clock, std.sys.Random } {
-    if is_adding(s) || !s.add.added_title.is_empty() { return }
+pub fn submit_add(mut s: State, row_id: str, keep_open: bool) needs { plugin.Budget, plugin.Http, plugin.Store, std.sys.Clock, std.sys.Random } {
+    if is_adding(s) { return }
+    for i in 0..s.add.failed.len() {
+        if s.add.failed[i].row == row_id { send_failed(mut s, i); return }
+    }
+    if !s.add.added_title.is_empty() { return }
     s.selected = row_id.clone()
     refresh_add(mut s)
-    s.add.error = add_problem(s)
+    s.add.error = if s.add.too_long { TOO_LONG }
+        else if s.add.is_waiting { "The text is not read yet. Try again." }
+        else if s.add.draft.title.is_empty() { "Type a title for the task." }
+        else { list_problem(s, s.add.draft.list_query, s.add.list) }
     if !s.add.error.is_empty() { return }
-    let list_id = match s.add.list { .Some(list) => list.id.clone(), .None => "" }
-    let ids = new_ids(s.add.draft.items.len())
-    let task = bladetick.parse.draft_to_task(s.add.draft, list_id, s.add.today, s.account.offset_min ?? 0, ids)
+    let pick: Option<Pick> = match s.add.list {
+        .Some(list) => .Some(Pick { name: s.add.draft.list_query.clone(), id: list.id.clone() }),
+        .None => .None,
+    }
+    let from = s.add.read_from.clone() ?? return
+    let sent = SentAdd { row: row_id.clone(), title: s.add.draft.title.clone(), typed: add_line(s), from, pick }
+    s.add.is_fresh = send_add(mut s, sent, s.add.draft, s.add.list, keep_open)
+}
+
+/// Send a failed add again, as the user saw it the first time. The window stays open for the text in
+/// the search box.
+priv fn send_failed(mut s: State, at: u64) needs { plugin.Http, plugin.Store, std.sys.Clock, std.sys.Random } {
+    let f = s.add.failed[at].clone()
+    let draft = bladetick.parse.parse_quick_add(f.from.line, f.from.now, f.from.keep_dates)
+    let list = find_list(s, draft.list_query, f.pick)
+    s.add.error = list_problem(s, draft.list_query, list)
+    if s.add.error.is_empty() && send_add(mut s, f, draft, list, true) { let _ = take_failed(mut s, at) }
+}
+
+/// Send the task. False means that the request did not start.
+priv fn send_add(
+    mut s: State,
+    sent: SentAdd,
+    draft: bladetick.parse.Draft,
+    list: Option<bladetick.store.TickList>,
+    keep_open: bool,
+) -> bool needs { plugin.Http, plugin.Store, std.sys.Clock, std.sys.Random } {
+    let list_id = match list { .Some(found) => found.id.clone(), .None => "" }
+    let ids = new_ids(draft.items.len())
+    let task = bladetick.parse.draft_to_task(draft, list_id, bladetick.dates.day_of(sent.from.now), s.account.offset_min ?? 0, ids)
     let body = std.bytes.of_str(std.json.encode<bladetick.parse.NewTask>(task))
     let cache_id = if list_id.is_empty() { bladetick.store.INBOX_ID } else { list_id }
     begin_write(mut s.tasks, cache_id)
     match try bladetick.api.send("POST", TASK_PATH, body, bladetick.api.TOKEN_KEY) {
-        .Ok(id) => add_pending(mut s, id, .AddTask { line: add_line(s), title: task.title.clone(), keep_open, list_id: cache_id }),
+        .Ok(id) => {
+            add_pending(mut s, id, .AddTask { title: sent.title.clone(), keep_open, list_id: cache_id })
+            s.add.sent = .Some(sent.clone())
+            true
+        },
         .Err(error) => {
             end_write(mut s, cache_id, true)
             s.add.error = "Could not send the task: ${error.message("the request did not start")}"
+            false
         },
     }
 }
 
-/// Why the draft cannot be sent, or "".
-priv fn add_problem(s: State) -> str {
-    if s.add.too_long { return TOO_LONG }
-    if s.add.draft.title.is_empty() { return "Type a title for the task." }
-    list_problem(s)
+/// Remove the row of a failed add.
+pub fn dismiss_add(mut s: State, row_id: str) {
+    for i in 0..s.add.failed.len() {
+        if s.add.failed[i].row == row_id { let _ = take_failed(mut s, i); return }
+    }
+}
+
+/// Keep the add that has just failed in a row, because its text is no longer in the search box.
+priv fn keep_failed(mut s: State, reason: str) {
+    let sent = s.add.sent.clone() ?? return
+    s.add.failed_count += 1
+    sent.row = "failed:${s.add.failed_count}"
+    sent.reason = reason.clone()
+    s.add.failed.push(sent.clone())
+    // The row has the text now.
+    if s.add.argument == sent.typed { s.add.argument = "" }
 }
 
 /// Spaces separate words, and semicolons separate checklist items.
 priv fn is_too_long(line: str) -> bool {
-    if line.len() > MAX_LINE_BYTES { return true }
+    line.len() > MAX_LINE_BYTES || word_count(line) > MAX_LINE_WORDS
+}
+
+priv fn word_count(line: str) -> u64 {
     let bytes = std.bytes.of_str(line)
     let parts: u64 = 0
     let separators: Vec<u8> = [' ', ';', '\t', '\n']
     for b in separators { parts += std.bytes.count_byte(bytes, b) }
-    parts > MAX_LINE_WORDS
+    parts
 }
 
-/// Why the `~list` in the line has no list, or "".
-priv fn list_problem(s: State) -> str {
-    if s.add.draft.list_query.is_empty() || s.add.list is .Some(_) { return "" }
+/// Why the text after `~` has no list, or "".
+priv fn list_problem(s: State, query: str, list: Option<bladetick.store.TickList>) -> str {
+    if query.is_empty() || list is .Some(_) { return "" }
     if s.lists.synced_ms == 0 {
         if is_loading_lists(s) { return "The lists are still loading. Try again in a moment." }
         if !s.lists_error.is_empty() { return s.lists_error.clone() }
     }
-    "No list matches “${s.add.draft.list_query}”."
+    "No list matches “$query”."
 }
 
 /// IDs for new checklist items, in the 24-character form that TickTick uses.
@@ -208,13 +408,12 @@ priv fn new_ids(count: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Random } 
 /// TickTick has answered the create of `line`, or the request has failed.
 pub fn finish_add(
     mut s: State,
-    line: str,
     title: str,
     keep_open: bool,
     list_id: str,
     result: Result<plugin.HttpResponse, plugin.Error>,
 ) needs { plugin.Shell, plugin.Notify, plugin.Store } {
-    let same_line = add_line(s) == line
+    let same_line = shows_sent_line(s)
     match bladetick.api.read_reply(result) {
         .Ok(body) => {
             // Without the task in the cache, the mark makes a sync get it.
@@ -222,14 +421,15 @@ pub fn finish_add(
             end_write(mut s, list_id, kept)
             if !kept && s.tasks.keeps_tasks { ask_for(mut s.tasks, list_id) }
             s.add.error = ""
-            s.add.keep_dates = false
-            if same_line { s.add.added_title = title.clone() }
-            else if s.add.argument == line { s.add.argument = "" }
-            // The window stays open when the user has already gone on to other text or another screen.
-            if !keep_open && same_line && top_screen(s) is .Add {
+            if same_line { s.add.added_title = title.clone(); s.add.keep_dates = false }
+            // An empty search box must not bring the argument back. While it shows the added task,
+            // `change_line` does this.
+            if !same_line || !s.query.is_empty() { s.add.argument = "" }
+            if !keep_open && top_screen(s) is .Add {
                 if s.screens.len() == 1 {
+                    // New text stays for the next time.
                     plugin.Shell.close()
-                } else {
+                } else if same_line {
                     // A plugin cannot clear the search box, so the list must not filter by this text.
                     s.tasks.left_text = s.query.clone()
                     s.tasks.left_title = title.clone()
@@ -244,14 +444,25 @@ pub fn finish_add(
             end_write(mut s, list_id, !unknown)
             if unknown && s.tasks.keeps_tasks { ask_for(mut s.tasks, list_id) }
             let reason = if unknown { "${error.short()} $MAYBE_ADDED" } else { error.message() }
-            s.add.error = if same_line { reason } else { "“$title”: $reason" }
+            if same_line { s.add.error = reason } else { s.add.error = "“$title”: $reason"; keep_failed(mut s, reason) }
         },
     }
+    s.add.sent = .None
 }
 
 /// Tell the user when a request to add a task was cancelled, because TickTick may have received it.
 priv fn warn_cancelled_add(mut s: State) {
-    if is_adding(s) { s.add.error = "The add was interrupted. $MAYBE_ADDED" }
+    if !is_adding(s) { return }
+    s.add.error = "The add was interrupted. $MAYBE_ADDED"
+    if !shows_sent_line(s) { keep_failed(mut s, s.add.error) }
+    s.add.sent = .None
+}
+
+/// True while the search box has the text of the task that waits for its reply. Tab can have completed it.
+priv fn shows_sent_line(s: State) -> bool {
+    let sent = s.add.sent.clone() ?? return false
+    let line = add_line(s)
+    line == sent.typed || line == sent.from.line
 }
 
 priv fn is_adding(s: State) -> bool {
@@ -319,19 +530,20 @@ priv fn add_view(s: State) -> plugin.View {
             sections.push(plugin.section(if s.add.suggestions[0].id.starts_with("list:") { "Lists" } else { "Tags" }, rows))
         }
     }
+    if !s.add.failed.is_empty() { sections.push(plugin.section("Not added: ${s.add.failed.len()}", failed_rows(s))) }
     plugin.list(
         placeholder: "call bank tomorrow 3pm !high #admin ~Personal",
         sections: sections,
         selected: .Some(s.selected.clone()),
         loading: is_adding(s) || (is_loading_lists(s) && s.lists.synced_ms == 0),
         error: s.add.error.clone(),
-        detail: !is_empty,
+        detail: !sections.is_empty(),
         can_go_back: s.screens.len() > 1,
         empty: .Some(plugin.empty("Type a task",
             icon: "plus.circle",
             message: "tomorrow 3pm, fri, every mon · !high · #tag · ~list · remind 30m · :: item; item · \"quoted text\" stays in the title")),
         // Enter runs the first action, so without a row it must be the add.
-        actions: if is_empty { [plugin.action("add", "Add Task", icon: "plus"), account] } else { [account] },
+        actions: if sections.is_empty() { [plugin.action("add", "Add Task", icon: "plus"), account] } else { [account] },
     )
 }
 
@@ -358,9 +570,9 @@ priv fn preview_row(s: State) -> plugin.ListItem {
     if s.add.too_long {
         return plugin.item(PREVIEW_ROW, TOO_LONG, icon: "exclamationmark.triangle.fill", tint: "red", actions: actions)
     }
-    let problem = list_problem(s)
+    let problem = list_problem(s, s.add.draft.list_query, s.add.list)
     plugin.item(PREVIEW_ROW,
-        if s.add.draft.title.is_empty() { "Untitled" } else { s.add.draft.title.clone() },
+        if s.add.read_from is .None { "Reading the text" } else if s.add.draft.title.is_empty() { "Untitled" } else { s.add.draft.title.clone() },
         subtitle: if problem.is_empty() { due_text(s) } else { problem.clone() },
         icon: if problem.is_empty() { "circle.fill" } else { "exclamationmark.triangle.fill" },
         tint: if problem.is_empty() { "blue" } else { "red" },
@@ -378,6 +590,24 @@ priv fn suggestion_row(s: State, row: Suggestion) -> plugin.ListItem {
         metadata: if s.selected == row.id { draft_facts(s) } else { [] },
         actions: add_actions(s, row.id),
     )
+}
+
+/// The adds that failed after the user went on. Rows that do not fit come back when others go.
+priv fn failed_rows(s: State) -> Vec<plugin.ListItem> {
+    let rows: Vec<plugin.ListItem> = []
+    let bytes: u64 = 0
+    for f in s.add.failed {
+        bytes += 200 + f.title.len() + f.from.line.len()
+        if bytes > MAX_ROWS_BYTES && !rows.is_empty() { break }
+        rows.push(plugin.item(f.row, f.title,
+            subtitle: f.reason.clone(), icon: "exclamationmark.triangle", tint: "red", completion: f.from.line.clone(), accessory: "Tab",
+            metadata: if s.selected == f.row { [plugin.meta("Not added", f.reason)] } else { [] },
+            actions: [
+                plugin.action("add", "Add Again", icon: "arrow.clockwise"),
+                plugin.action("dismiss-add", "Dismiss", icon: "xmark", shortcut: "cmd+shift+x"),
+            ]))
+    }
+    rows
 }
 
 /// "Tomorrow 3:00 PM" for the row.

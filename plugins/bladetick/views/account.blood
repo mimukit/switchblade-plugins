@@ -64,7 +64,7 @@ pub fn open_sign_in(mut s: State) {
     push_screen(mut s, .SignIn)
 }
 
-pub fn submit_sign_in(mut s: State, fields: Vec<plugin.FieldEntry>) needs { plugin.Http, plugin.Store, plugin.Secrets, std.sys.Clock } {
+pub fn submit_sign_in(mut s: State, fields: Vec<plugin.FieldEntry>) needs { plugin.Budget, plugin.Http, plugin.Store, plugin.Secrets, std.sys.Clock } {
     cancel_token_check(mut s)
     let token = field_text(fields, TOKEN_FIELD)
     s.form = SignInForm { offset_text: field_text(fields, OFFSET_FIELD) }
@@ -119,7 +119,7 @@ pub fn finish_token_check(
     mut s: State,
     offset_min: i64,
     result: Result<plugin.HttpResponse, plugin.Error>,
-) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
+) needs { plugin.Budget, plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
     match bladetick.api.read_list_count(result) {
         .Ok(count) => {
             drop_all_pending(mut s)
@@ -195,7 +195,7 @@ pub fn finish_count(mut s: State, result: Result<plugin.HttpResponse, plugin.Err
 }
 
 /// Delete the token, the offset and the whole cache, then show the sign-in form.
-pub fn sign_out(mut s: State) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
+pub fn sign_out(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
     drop_all_pending(mut s)
     let failure = (try delete_account()).err()
     load_account(mut s)

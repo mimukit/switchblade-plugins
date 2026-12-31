@@ -179,7 +179,8 @@ test "a reply that arrives after the text has changed leaves the new text alone"
         l.press("enter")
         assert l.requests.len() == 1
         l.reply(l.requests[0].id, 200, "")
-        assert !l.hidden
+        // Enter closes the window. The new text is there when it opens again.
+        assert l.hidden
         assert l.toasts == ["Added: buy milk"]
         assert preview_title(l) == "buy eggs"
         l.press("enter")
@@ -241,6 +242,15 @@ test "Enter on a suggestion adds the task with that suggestion" {
         l.reply(l.requests[0].id, 200, "")
         l.press("enter")
         assert l.requests.is_empty()
+        // Tab during the wait writes the same task into the box.
+        l.type_text("buy tea ~wo")
+        l.press("down")
+        l.press("cmd+enter")
+        l.press("tab")
+        assert l.query == "buy tea ~Work "
+        l.reply(l.requests[0].id, 200, "")
+        l.press("enter")
+        assert l.requests.is_empty() && preview_title(l) == "Added: buy tea"
         // The action names its row, also when no Select event came before it.
         l.type_text("buy tea #ho")
         l.send(.Action { id: "add", item_id: "tag:home" })
@@ -296,6 +306,282 @@ test "the argument is the text while the search box is empty, until it is added"
         late.reply(late.requests[0].id, 200, "")
         late.press("escape")
         assert late.row_ids().is_empty()
+    }
+}
+
+test "an add forgets the argument, also after Tab and after other text" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add(add_disk(0), "buy milk ~Wo")
+        l.press("tab")
+        assert l.query == "buy milk ~Work "
+        l.press("cmd+enter")
+        l.reply(l.requests[0].id, 200, "")
+        l.press("escape")
+        l.press("enter")
+        assert l.row_ids().is_empty() && l.requests.is_empty()
+
+        let other = open_add(add_disk(0), "buy milk")
+        other.type_text("buy eggs")
+        other.press("cmd+enter")
+        other.reply(other.requests[0].id, 200, "")
+        other.press("escape")
+        assert other.row_ids().is_empty()
+    }
+}
+
+test "a late reply leaves the date switch of the next text alone" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk")
+        l.press("cmd+enter")
+        l.type_text("read tomorrow never dies")
+        l.press("cmd+shift+d")
+        l.reply(l.requests[0].id, 200, "")
+        assert preview_title(l) == "read tomorrow never dies"
+        l.press("cmd+enter")
+        assert l.requests[0].body.contains("\"title\":\"read tomorrow never dies\"")
+        // The switch belongs to the text that was sent, so the next text starts without it.
+        l.type_text("call tomorrow")
+        assert preview_title(l) == "call"
+    }
+}
+
+test "a failed add whose text is gone stays in a row, and Tab brings it back" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text(EXAMPLE)
+        l.press("cmd+shift+d")
+        l.press("cmd+enter")
+        l.type_text("b")
+        l.reply(l.requests[0].id, 500, "")
+        assert l.row_ids() == ["preview", "failed:1"]
+        assert l.selected_id() == "preview" && preview_title(l) == "b"
+        assert l.row("failed:1") is .Some(row) && row.title == "call bank tomorrow 3pm" && row.subtitle.contains("may have been added")
+        // It stays while the user goes on, also with an empty search box.
+        l.type_text("buy eggs")
+        l.press("cmd+enter")
+        l.reply(l.requests[0].id, 200, "")
+        assert l.row_ids() == ["preview", "failed:1"]
+        l.press("escape")
+        assert l.row_ids() == ["failed:1"] && l.selected_id() == "failed:1"
+        l.press("tab")
+        assert l.query == EXAMPLE && l.row_ids() == ["preview"]
+        assert preview_title(l) == "call bank tomorrow 3pm"
+        assert l.error().contains("may have been added")
+        assert l.requests.is_empty()
+    }
+}
+
+test "Enter on a failed row sends the same task again" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text(EXAMPLE)
+        l.press("cmd+enter")
+        l.type_text("buy eggs")
+        l.reply(l.requests[0].id, 429, "")
+        l.press("down")
+        l.press("enter")
+        l.press("enter")
+        assert l.requests.len() == 1 && l.requests[0].body == EXAMPLE_BODY
+        assert l.row_ids() == ["preview"]
+        // A second failure keeps it, and two failures have two rows.
+        l.reply(l.requests[0].id, 429, "")
+        l.press("cmd+enter")
+        l.type_text("c")
+        l.fail_request(l.requests[0].id, .Timeout, "HTTP request timed out")
+        assert l.row_ids() == ["preview", "failed:2", "failed:3"]
+        l.press("down")
+        l.press("enter")
+        l.reply(l.requests[0].id, 200, "")
+        assert l.toasts == ["Added: call bank"] && !l.hidden
+        assert l.row_ids() == ["preview", "failed:3"]
+        assert preview_title(l) == "c"
+        l.press("down")
+        l.menu("dismiss-add")
+        assert l.row_ids() == ["preview"] && l.requests.is_empty()
+    }
+}
+
+test "a new sign-in keeps the text of the add that it cancels" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk")
+        l.press("cmd+enter")
+        l.type_text("b")
+        l.press("cmd+shift+u")
+        l.press("enter")
+        l.submit([("token", "tp_other"), ("offset", "+06:00")])
+        l.reply(l.requests[1].id, 200, NEW_LISTS)
+        assert l.row("failed:1") is .Some(row) && row.title == "buy milk" && row.subtitle.contains("may have been added")
+    }
+}
+
+/// A signed-in disk with these open lists, as (ID, name in JSON).
+priv fn disk_with_lists(lists: Vec<(str, str)>) -> harness.Disk {
+    let rows: Vec<str> = []
+    for list in lists { rows.push("{\"id\":\"${list.0}\",\"name\":\"${list.1}\"}") }
+    harness.Disk.of(
+        [("account/offset", "+06:00"), ("cache/lists", "{\"synced_ms\":$ADD_NOW_MS,\"lists\":[${std.text.join(rows, ",")}],\"tags\":[]}")],
+        [("token", "tp_synthetic_token_123")],
+    )
+}
+
+test "a suggestion sends its own list, also when another list has the same name" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let disk = disk_with_lists([
+            ("w1", "Work"), ("w2", "Work"), ("s1", "Side projects"), ("s2", "Side-projects"), ("i1", "Inbox"),
+            ("b1", "ends in \\\\"), ("c1", "a::b"), ("c2", "ab"), ("q1", "say \\\"hi\\\""),
+        ])
+        let cases: Vec<(str, str)> = [
+            ("wo", "w1"), ("wo", "w2"), ("side", "s1"), ("side", "s2"), ("inb", "i1"), ("ends", "b1"), ("a:", "c1"), ("say", "q1"),
+        ]
+        for c in cases {
+            for use_tab in [false, true] {
+                let l = open_add(disk, "")
+                l.type_text("buy milk ~${c.0}")
+                while l.selected_id() != "list:${c.1}" {
+                    let before = l.selected_id()
+                    l.press("down")
+                    assert l.selected_id() != before
+                }
+                if use_tab {
+                    l.press("tab")
+                    // The list stays while the user types on.
+                    l.type_text("${l.query}fri")
+                }
+                l.press("cmd+enter")
+                assert l.requests.len() == 1
+                assert "${c.1}: ${l.requests[0].body}".contains("${c.1}: {\"title\":\"buy milk\",\"projectId\":\"${c.1}\"")
+                // The list also stays with a failed add.
+                l.type_text("b")
+                l.reply(l.requests[0].id, 429, "")
+                l.press("down")
+                l.press("tab")
+                l.press("cmd+enter")
+                assert l.requests[0].body.contains("\"projectId\":\"${c.1}\"")
+            }
+        }
+        // Another name ends the choice.
+        let l = open_add(disk, "")
+        l.type_text("a ~wo")
+        l.press("down")
+        l.press("down")
+        l.press("tab")
+        l.type_text("a ~Wor")
+        l.type_text("a ~Work ")
+        l.press("cmd+enter")
+        assert l.requests[0].body.contains("\"projectId\":\"w1\"")
+        // The Inbox row stays the Inbox.
+        l.type_text("b ~inb")
+        l.press("tab")
+        l.reply(l.requests[0].id, 200, "")
+        l.press("cmd+enter")
+        assert !l.requests[0].body.contains("projectId")
+    }
+}
+
+/// `count` lists as TickTick sends them.
+priv fn lists_reply(count: u64) -> str {
+    let rows: Vec<str> = []
+    for i in 0..count {
+        rows.push("{\"id\":\"6226ff9877acee87727f6b${100 + i}\",\"name\":\"Synthetic work list $i\",\"color\":\"#F18181\",\"closed\":false,\"groupId\":\"6436176a47fd2e05f26ef56e\",\"viewMode\":\"list\",\"permission\":\"write\",\"kind\":\"TASK\"}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// A line of `size` bytes, or of the most words that the plugin reads, made of `unit`.
+priv fn line_of(size: u64, unit: str, tail: str) -> str {
+    let words: u64 = 0
+    for i in 0..unit.len() { if unit.byte(i) == ' ' || unit.byte(i) == ';' { words += 1 } }
+    let count = (size - tail.len()) / unit.len()
+    if words > 0 { count = std.num.min(count, 290 / words) }
+    "${std.text.repeat(unit, count)}$tail"
+}
+
+test "suggestions for a long text stay inside the fuel limit of a view" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let lists: Vec<(str, str)> = []
+        for i in 0..8u64 { lists.push(("l$i", "Work $i ${std.text.repeat("ম", 40)}")) }
+        let disk = disk_with_lists(lists)
+        for unit in ["মায়েরজন্যদুধ ", "abcdefghijklmnopqrstu ", "ম", "a", "#ab ", "; b"] {
+            // The shorter lines have more suggestions.
+            for size in [1_300u64, 2_800, 5_800] {
+                for tail in [" ~wo", " #x #y !high :: a; b ~wo"] {
+                    let l = open_add(disk, "")
+                    // Failed rows carry whole lines too.
+                    for i in 0..4u64 {
+                        l.type_text(line_of(size, unit, " $i"))
+                        l.press("cmd+enter")
+                        l.type_text(line_of(size, unit, tail))
+                        if !l.requests.is_empty() { l.reply(l.requests[0].id, 500, "") }
+                    }
+                    assert l.row_ids().len() > 2 || l.trap != ""
+                    for i in 0..3u64 {
+                        l.press("down")
+                        assert "$unit $size ${l.view_fuel} ${l.trap}: ${within_limits(l)}" == "$unit $size ${l.view_fuel} : true"
+                    }
+                }
+            }
+        }
+        // A short text has all the suggestions.
+        let l = open_add(disk, "a ~wo")
+        assert l.row_ids().len() == 9
+    }
+}
+
+test "a large reply with a long text stays inside the fuel limit of an event" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let units: Vec<str> = ["every ", "mon ", "one more word ", "at 9 ", "\"", "#a#", "fri to ", "oct "]
+        for unit in units {
+            let line = line_of(6_000, unit, " tomorrow 3pm ~w")
+            // The minute changes while the lists load.
+            let l = open_add(add_disk(600_001), "")
+            l.type_text(line)
+            l.now_ms += 60_000
+            l.reply(l.requests[1].id, 200, "[]")
+            l.now_ms += 60_000
+            l.reply(l.requests[0].id, 200, lists_reply(150))
+            assert "$unit ${l.event_fuel} ${l.trap}: ${within_limits(l)}" == "$unit ${l.event_fuel} : true"
+            if l.yielded { l.send(.Continue) }
+            l.press("cmd+enter")
+            l.now_ms += 60_000
+            l.press("cmd+shift+d")
+            assert "$unit ${l.event_fuel} ${l.trap}: ${within_limits(l)}" == "$unit ${l.event_fuel} : true"
+
+            // The sign-in counts the lists, then reads the argument.
+            let signed_out = open_add(harness.Disk.empty(), line)
+            signed_out.submit([("token", "tp_synthetic_token_123"), ("offset", "+06:00")])
+            signed_out.reply(signed_out.requests[0].id, 200, lists_reply(150))
+            assert "$unit ${signed_out.event_fuel} ${signed_out.trap}: ${within_limits(signed_out)}" == "$unit ${signed_out.event_fuel} : true"
+        }
+        // Many long names take several turns.
+        let rows: Vec<str> = []
+        for i in 0..240u64 { rows.push("{\"id\":\"i$i\",\"name\":\"$i ${std.text.repeat("É", 45)}\"}") }
+        let many = open_add(add_disk(600_001), "")
+        many.type_text("${std.text.repeat("one more word ", 90)} ~ÉZ")
+        many.reply(many.requests[0].id, 200, "[${std.text.join(rows, ",")}]")
+        let turns: u64 = 0
+        while many.yielded && turns < 9 { many.yielded = false; many.send(.Continue); turns += 1 }
+        assert many.trap == "" && turns > 0 && turns < 9
+        assert many.row("preview") is .Some(row) && row.subtitle.contains("No list matches")
+        many.type_text("a ~239")
+        assert many.row_ids() == ["preview", "list:i239"] && row_fact(many, "preview", "List").starts_with("239 ")
+        assert within_limits(many)
+
+        // The text is read in the next turn, and never sent before that.
+        let l = open_add(harness.Disk.empty(), line_of(6_000, "onemoreeverylongerword ", " tomorrow 3pm"))
+        l.submit([("token", "tp_synthetic_token_123"), ("offset", "+06:00")])
+        l.reply(l.requests[0].id, 200, lists_reply(150))
+        assert l.yielded
+        l.send(.Continue)
+        assert row_fact(l, "preview", "Time") == "3:00 PM"
+        // Enter with the most lists and a line that was not read in this minute.
+        l.now_ms += 60_000
+        l.reply(l.requests[0].id, 200, lists_reply(170))
+        l.now_ms += 60_000
+        l.press("cmd+enter")
+        assert within_limits(l)
+        assert l.requests[l.requests.len() - 1].method == "POST"
     }
 }
 
@@ -379,8 +665,8 @@ test "a long text stays inside the fuel limits, and a longer one is refused" {
             "a ", "every ", "mon ", "at 9 ", "next ", "oct ", "1 ", "12-", "#t ", "#a#", "remind ", "~x ", "\"", "\\\"", "\\", "; ", "in 3 ", "a,", "fri to ",
             "মা ", "x", "@", "last fri ", "2 to ", "every mon, ", "1/2/", "::;a", "\" ",
         ]
-        // 8,000 bytes is the most that the plugin reads.
-        for size in [2_000u64, 8_000] {
+        // 6,000 bytes is the most that the plugin reads.
+        for size in [2_000u64, 6_000] {
             for unit in units {
                 let tail = " tomorrow 3pm ~w"
                 let line = "${std.text.repeat(unit, (size - tail.len()) / unit.len())}$tail"
@@ -392,9 +678,9 @@ test "a long text stays inside the fuel limits, and a longer one is refused" {
                 assert "$unit ${l.event_fuel}: ${within_limits(l)}" == "$unit ${l.event_fuel}: true"
             }
         }
-        // 2,000 characters of normal text are read and sent.
+        // 300 words of normal text are read and sent.
         let l = open_add_ready()
-        l.type_text("${std.text.repeat("one more word of this task ", 74)}fri")
+        l.type_text("${std.text.repeat("one more word of this task ", 49)}fri")
         l.press("cmd+enter")
         assert l.requests[0].body.contains("2026-10-09T00:00:00.000+0600")
         l.reply(l.requests[0].id, 200, "")

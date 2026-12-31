@@ -76,7 +76,7 @@ priv fn split_words(text: str, mut d: Draft) -> Vec<bladetick.dates.Word> {
         } else if b == '"' && closing_quote(text, i + 1) is .Some(end) {
             word.push(text[from..i])
             if word == "~" && !literal && d.list_query.is_empty() && end > i + 1 {
-                d.list_query = std.text.trim(text[(i + 1)..end])
+                d.list_query = std.text.trim(unescape(text[(i + 1)..end].clone()))
                 word = ""
             } else {
                 word.push(unescape(text[(i + 1)..end].clone()))
@@ -274,42 +274,68 @@ priv fn take_dates(mut d: Draft, mut words: Vec<bladetick.dates.Word>, now: i64)
 
 // --- Lists ---
 
-priv fn list_key(name: str) -> str {
-    let low = std.text.lower(name)
-    std.text.trim(std.text.replace(std.text.replace(low, "-", " "), "_", " "))
+/// Only this much of a list name takes part in a match. It limits the fuel for many long names.
+priv const MATCH_BYTES: u64 = 90
+
+/// A list name in the forms that a match reads. Making them costs much more fuel than a match.
+@derive(Eq)
+pub struct ListName {
+    /// Lower case. It is "" for a closed list, so that it never matches.
+    pub low: str
+    /// `low` with a space for each hyphen and underscore.
+    pub key: str
+    /// `key` without spaces.
+    pub letters: str
+}
+
+pub fn ListName.of(list: bladetick.store.TickList) -> ListName {
+    if list.closed { ListName { low: "", key: "", letters: "" } } else { name_forms(list.name) }
+}
+
+priv fn name_forms(name: str) -> ListName {
+    let trimmed = std.text.trim(name)
+    let low = std.text.lower(trimmed[0..trimmed.floor_char_boundary(std.num.min(trimmed.len(), MATCH_BYTES))].clone())
+    let key = std.text.trim(std.text.replace(std.text.replace(low, "-", " "), "_", " "))
+    let letters = std.text.replace(key, " ", "")
+    ListName { low, key, letters }
 }
 
 /// True when the letters of `needle` are in `hay` in the same order.
 priv fn in_order(needle: str, hay: str) -> bool {
-    let i: u64 = 0
-    for at in 0..hay.len() {
-        if i < needle.len() && hay.byte(at) == needle.byte(i) { i += 1 }
+    if needle.len() > hay.len() { return false }
+    let at: u64 = 0
+    for i in 0..needle.len() {
+        at = std.text.find_byte_in(hay, at, hay.len(), needle.byte(i))
+        if at == hay.len() { return false }
+        at += 1
     }
-    i == needle.len()
+    true
 }
 
-/// Find the open list that the text after `~` names: the exact name, then the start of a name, then a
-/// part of a name, then its letters in order. `inbox` always means the Inbox.
-pub fn resolve_list(query: str, lists: Vec<bladetick.store.TickList>) -> Option<bladetick.store.TickList> {
-    let q = list_key(query)
-    if q.is_empty() { return .None }
-    if q == "inbox" { return .Some(bladetick.store.inbox()) }
-    let letters = std.text.replace(q, " ", "")
+/// Find the open list that the text after `~` names: the exact name, then the name with other hyphens
+/// or underscores, then the start of a name, then a part of a name, then its letters in order. `inbox`
+/// always means the Inbox. `names` has the `ListName` of each list.
+pub fn resolve_list(query: str, lists: Vec<bladetick.store.TickList>, names: Vec<ListName>) -> Option<bladetick.store.TickList> {
+    if query.is_empty() { return .None }
+    let q = name_forms(query)
+    if q.key == "inbox" { return .Some(bladetick.store.inbox()) }
+    if q.low.is_empty() { return .None }
     // The best match so far, and how good it is: 1 is the best.
-    let best: u64 = 5
+    let best: u64 = 6
     let found: u64 = 0
-    for i in 0..lists.len() {
-        if lists[i].closed { continue }
-        let key = list_key(lists[i].name)
-        let rank: u64 = if key == q { 1 }
-            else if best > 2 && key.starts_with(q) { 2 }
-            else if best > 3 && key.contains(q) { 3 }
-            else if best > 4 && in_order(letters, std.text.replace(key, " ", "")) { 4 }
-            else { 5 }
+    for i in 0..names.len() {
+        if names[i].low.is_empty() { continue }
+        let rank: u64 = if names[i].low == q.low { 1 }
+            else if q.key.is_empty() { 6 }
+            else if best > 2 && names[i].key == q.key { 2 }
+            else if best > 3 && names[i].key.starts_with(q.key) { 3 }
+            else if best > 4 && names[i].key.contains(q.key) { 4 }
+            else if best > 5 && in_order(q.letters, names[i].letters) { 5 }
+            else { 6 }
         if rank < best { best = rank; found = i }
         if best == 1 { break }
     }
-    if best == 5 { .None } else { .Some(lists[found].clone()) }
+    if best == 6 { .None } else { .Some(lists[found].clone()) }
 }
 
 // --- The TickTick body ---
@@ -391,8 +417,12 @@ pub fn trailing_token(text: str) -> Token {
     if text.byte(at) == '~' { .List { at, query } } else { .Tag { at, query } }
 }
 
-/// How to write a list in the line.
+/// How to write a list in the line, so that the line reads back as `name`.
 pub fn list_token(name: str) -> str {
-    let plain = !name.contains(" ") && !name.contains("\\") && !name.contains("\t")
-    if plain { "~$name" } else { "~\"$name\"" }
+    // A checklist starts at `::`, also inside quotes.
+    let special = name.contains("\\") || name.contains("\"") || name.contains("::")
+    if !special && std.text.skip_bytes(name, 0, |b| !std.text.is_ascii_space(b)) == name.len() { return "~$name" }
+    // The backslash comes first, so that it does not escape its own escapes.
+    let safe = std.text.replace(std.text.replace(std.text.replace(name, "\\", "\\\\"), "\"", "\\\""), ":", "\\:")
+    "~\"$safe\""
 }

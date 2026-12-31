@@ -26,7 +26,7 @@ pub enum Work {
     LoadLists
     LoadTags
     /// Create the task that `line` describes.
-    AddTask { line: str, title: str, keep_open: bool, list_id: str }
+    AddTask { title: str, keep_open: bool, list_id: str }
     /// Replace the tasks of a list. `window` marks the second way to get the Inbox.
     SyncTasks { list_id: str, asked_at: u64, window: bool }
     /// Complete or reopen a task.
@@ -79,13 +79,13 @@ pub fn init(ctx: plugin.InitContext) -> State needs {
 }
 
 /// Load what the root screen shows. The account must be ready.
-pub fn open_root(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
+pub fn open_root(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, std.sys.Clock } {
     if s.screens[0] is .Add { open_add(mut s); open_marked(mut s) } else { open_tasks(mut s) }
 }
 
 /// Leave the sign-in form with a working account. Add Task goes on with the task. The task list shows
 /// the account first.
-pub fn leave_sign_in(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
+pub fn leave_sign_in(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, std.sys.Clock } {
     if s.screens[0] is .Add { s.screens = [.Add] } else { show_above_root(mut s, .Account) }
     open_root(mut s)
 }
@@ -99,14 +99,14 @@ pub fn on(mut s: State, ev: plugin.Event) needs {
     // Reading the text of Add Task can take most of an event, and so can the work on the tasks.
     if on_add && !(ev is .Continue) { refresh_add(mut s) }
     match ev {
-        .Continue => work(mut s),
+        .Continue => if on_add && s.add.is_waiting { refresh_add(mut s); settle(mut s) } else { work(mut s) },
         .HttpDone { .. } | .Resume => if on_add { settle(mut s) } else { work(mut s) },
         _ => settle(mut s),
     }
 }
 
 priv fn handle(mut s: State, ev: plugin.Event) needs {
-    plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, plugin.Shell, plugin.Clipboard,
+    plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, plugin.Shell, plugin.Clipboard, plugin.Budget,
     std.sys.Clock, std.sys.Random,
 } {
     match ev {
@@ -136,6 +136,7 @@ priv fn handle(mut s: State, ev: plugin.Event) needs {
             "retry" => retry_list(mut s, item_id[ERROR_ROW.len()..item_id.len()].clone()),
             "add" => submit_add(mut s, item_id, false),
             "add-keep-open" => submit_add(mut s, item_id, true),
+            "dismiss-add" => dismiss_add(mut s, item_id),
             "keep-dates" => s.add.keep_dates = !s.add.keep_dates,
             "account" => open_account(mut s),
             "edit-account" => open_sign_in(mut s),
@@ -164,7 +165,7 @@ priv fn handle(mut s: State, ev: plugin.Event) needs {
                 .CountLists => finish_count(mut s, result),
                 .LoadLists => finish_lists(mut s, result),
                 .LoadTags => finish_tags(mut s, result),
-                .AddTask { line, title, keep_open, list_id } => finish_add(mut s, line, title, keep_open, list_id, result),
+                .AddTask { title, keep_open, list_id } => finish_add(mut s, title, keep_open, list_id, result),
                 .SyncTasks { list_id, asked_at, window } => finish_sync(mut s, list_id, asked_at, window, result),
                 .WriteTask { write_id } => finish_write(mut s, write_id, result),
             }
