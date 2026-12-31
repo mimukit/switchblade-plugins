@@ -1,0 +1,272 @@
+/// Complete, undo, and the queue that keeps the writes to one task in order.
+///
+/// A write changes the list first and TickTick second. When it fails, the list goes back to what
+/// TickTick has, and the error shows.
+namespace bladetick
+
+pub const UNDO_LIMIT: u64 = 10
+/// Switchblade allows 16 requests at a time. The sync and Add Task need some of them.
+priv const MAX_WRITES: u64 = 8
+
+pub struct TaskWrite {
+    pub id: u64
+    /// True for a reopen, false for a complete.
+    pub reopen: bool
+    pub list_id: str
+    pub task: bladetick.store.Task
+    pub sent: bool = false
+    /// The step of the complete that this write undoes, or 0.
+    pub undoes: u64 = 0
+    /// True when the task is open in the last state that TickTick confirmed.
+    pub was_open: bool
+}
+
+/// A task that the user completed, reopened or added in this window. A reply to an older request must
+/// not undo it.
+pub struct LocalChange {
+    pub task: bladetick.store.Task
+    pub list_id: str
+    /// False when the user completed the task.
+    pub open: bool
+    /// The step at which TickTick confirmed the change, or None while a write is on its way.
+    pub settled_at: Option<u64> = .None
+}
+
+pub struct UndoEntry {
+    /// The step of the complete. The list of entries is in this order.
+    pub step: u64
+    /// The step at which TickTick refused to reopen the task. After the next sync the entry goes away.
+    pub refused_at: Option<u64> = .None
+    pub list_id: str
+    pub task: bladetick.store.Task
+}
+
+priv fn note_change(mut t: TaskState, move change: LocalChange) {
+    for i in 0..t.changes.len() {
+        if t.changes[i].task.id == change.task.id { t.changes[i] = move change; return }
+    }
+    t.changes.push(move change)
+}
+
+/// Correct the tasks of list `i`, which TickTick was asked for at `asked_at`, with the changes that the
+/// reply can miss. An undo entry for a task that is open now, or that TickTick refused to reopen, has no
+/// use any more. One pass finds all of these tasks, because a list can have 3,000.
+pub fn keep_changes(mut t: TaskState, i: u64, asked_at: u64) {
+    // The tasks to look for, and true for the ones that the user completed.
+    let watched: std.Map<str, bool> = std.Map.new<str, bool>()
+    for entry in t.undo { watched.insert(entry.task.id.clone(), false) }
+    let late: Vec<LocalChange> = []
+    for change in t.changes {
+        if change.settled_at is .Some(at) && at < asked_at { continue }
+        watched.insert(change.task.id.clone(), !change.open)
+        late.push(change.clone())
+    }
+    if watched.is_empty() { return }
+    let found: std.Map<str, bool> = std.Map.new<str, bool>()
+    let j = t.lists[i].tasks.len()
+    while j > 0 {
+        j -= 1
+        let is_done = watched.lookup(t.lists[i].tasks[j].id) ?? continue
+        if is_done { t.lists[i].remove_at(j) } else { found.insert(t.lists[i].tasks[j].id.clone(), true) }
+    }
+    for change in late {
+        if change.open && change.list_id == t.lists[i].id && !found.contains(change.task.id) { put_task(mut t, change.list_id, change.task) }
+    }
+    let kept: Vec<UndoEntry> = []
+    for entry in t.undo {
+        let refused = entry.list_id == t.lists[i].id && entry.refused_at is .Some(at) && at < asked_at
+        if !refused && !found.contains(entry.task.id) { kept.push(entry.clone()) }
+    }
+    t.undo = move kept
+}
+
+/// Show that a change failed. A toast shows on every screen and also when the window is hidden. The
+/// error stays on the list until the user has seen it there.
+pub fn report_failure(mut t: TaskState, message: str) needs { plugin.Notify } {
+    t.failures += 1
+    t.error = if t.failures == 1 { message.clone() } else { "${t.failures} changes failed. The last one: $message" }
+    plugin.Notify.toast(t.error)
+}
+
+pub fn clear_failures(mut t: TaskState) {
+    t.error = ""
+    t.failures = 0
+}
+
+/// The titles of the changes that have no reply yet, or "".
+pub fn waiting_changes(s: State) -> str {
+    let titles: Vec<str> = []
+    for write in s.tasks.writes { titles.push(write.task.title()) }
+    if is_adding(s) && s.add.sent is .Some(sent) { titles.push(sent.title.clone()) }
+    if titles.is_empty() { return "" }
+    let first = "“${bladetick.store.cut(titles[0], MAX_ROW_TITLE)}”"
+    if titles.len() == 1 { first } else { "$first and ${titles.len() - 1} more" }
+}
+
+/// Complete the task `task_id`. It does nothing when the task is not in the list any more.
+pub fn complete_task(mut s: State, task_id: str) needs { plugin.Http, plugin.Store, plugin.Notify } {
+    let (i, j) = find_task(s.tasks, task_id) ?? return
+    let task = s.tasks.lists[i].tasks[j].clone()
+    let list_id = s.tasks.lists[i].id.clone()
+    let repeats = task.repeats()
+    begin_write(mut s.tasks, list_id)
+    remove_task(mut s.tasks, task_id)
+    // TickTick makes the next date of a repeating task, and a reopen does not remove it.
+    if !repeats { let step = s.tasks.next_step(); add_undo(mut s.tasks, UndoEntry { step, list_id: list_id.clone(), task: task.clone() }) }
+    plugin.Notify.toast("Completed: ${task.title()}")
+    queue_write(mut s, list_id, task, false, 0)
+}
+
+/// Reopen the task that was completed last.
+pub fn undo_last(mut s: State) needs { plugin.Http, plugin.Store, plugin.Notify } {
+    let entry = (try s.tasks.undo.pop()).ok() ?? return
+    begin_write(mut s.tasks, entry.list_id)
+    put_task(mut s.tasks, entry.list_id, entry.task)
+    s.tasks.selected = entry.task.id.clone()
+    s.tasks.touched = true
+    plugin.Notify.toast("Marked as not done: ${entry.task.title()}")
+    queue_write(mut s, entry.list_id, entry.task, true, entry.step)
+}
+
+priv fn queue_write(mut s: State, list_id: str, task: bladetick.store.Task, reopen: bool, undoes: u64) needs { plugin.Http, plugin.Store, plugin.Notify } {
+    note_change(mut s.tasks, LocalChange { task: task.clone(), list_id: list_id.clone(), open: reopen })
+    // An older write has no reply yet, so TickTick has not confirmed the state that the list shows.
+    let was_open = if next_write(s.tasks, task.id) is .Some(i) { s.tasks.writes[i].was_open } else { !reopen }
+    let id = s.tasks.next_step()
+    s.tasks.writes.push(TaskWrite { id, reopen, list_id: list_id.clone(), task: task.clone(), undoes, was_open })
+    send_writes(mut s)
+}
+
+/// Send each write that has no older write to the same task.
+pub fn send_writes(mut s: State) needs { plugin.Http, plugin.Store, plugin.Notify } {
+    let busy: u64 = 0
+    for write in s.tasks.writes { if write.sent { busy += 1 } }
+    let i: u64 = 0
+    while i < s.tasks.writes.len() && busy < MAX_WRITES {
+        let write = s.tasks.writes[i].clone()
+        i += 1
+        if write.sent || has_older_write(s.tasks, write) { continue }
+        let sent = if write.reopen {
+            let body = bladetick.api.reopen_body(write.task.id, project_of(write))
+            try bladetick.api.send("POST", bladetick.api.task_path(write.task.id), std.bytes.of_str(body), bladetick.api.TOKEN_KEY)
+        } else {
+            try bladetick.api.send("POST", bladetick.api.complete_path(project_of(write), write.task.id), [], bladetick.api.TOKEN_KEY)
+        }
+        match sent {
+            .Ok(id) => {
+                s.tasks.writes[i - 1].sent = true
+                busy += 1
+                add_pending(mut s, id, .WriteTask { write_id: write.id })
+            },
+            .Err(error) => {
+                // Too many requests are open. The next reply sends the write.
+                if error.kind is .RateLimited && !s.pending.is_empty() { return }
+                finish_write(mut s, write.id, .Err(error))
+                return
+            },
+        }
+    }
+}
+
+priv fn has_older_write(t: TaskState, write: TaskWrite) -> bool {
+    for other in t.writes { if other.id < write.id && other.task.id == write.task.id { return true } }
+    false
+}
+
+/// The list ID for the request. A task from TickTick always has one.
+priv fn project_of(write: TaskWrite) -> str {
+    let id = write.task.project_id()
+    if id.is_empty() { write.list_id.clone() } else { id }
+}
+
+/// TickTick has answered a write, or the write has failed.
+pub fn finish_write(mut s: State, write_id: u64, result: Result<plugin.HttpResponse, plugin.Error>) needs { plugin.Http, plugin.Store, plugin.Notify } {
+    let kept: Vec<TaskWrite> = []
+    let found: Option<TaskWrite> = .None
+    for write in s.tasks.writes { if write.id == write_id { found = .Some(write.clone()) } else { kept.push(write.clone()) } }
+    s.tasks.writes = move kept
+    let write = found ?? return
+    let failure: Option<bladetick.api.ApiError> = match bladetick.api.read_reply(result) { .Ok(_) => .None, .Err(error) => .Some(error) }
+    let known = !bladetick.api.may_have_arrived(result)
+    let is_open = if failure is .None { write.reopen } else { write.was_open }
+    for i in 0..s.tasks.writes.len() { if s.tasks.writes[i].task.id == write.task.id { s.tasks.writes[i].was_open = is_open } }
+    // The user has changed the task again. A write that asks for the state that TickTick has is done.
+    let skipped = false
+    if known { while next_write(s.tasks, write.task.id) is .Some(i) && s.tasks.writes[i].reopen == is_open { let _ = try s.tasks.writes.remove(i); skipped = true } }
+    let is_last = next_write(s.tasks, write.task.id) is .None
+    // After a failure only TickTick knows the state: the task can be done or deleted in another app.
+    let needs_sync = failure is .Some(_) || (!write.reopen && write.task.repeats())
+    if is_last {
+        match failure {
+            .Some(error) => {
+                if !skipped { revert_write(mut s, write, error) }
+                // The plugin does not know the state, so it corrects no reply.
+                drop_change(mut s.tasks, write.task.id)
+            },
+            .None => {
+                let settled_at = s.tasks.next_step()
+                note_change(mut s.tasks, LocalChange { task: write.task.clone(), list_id: write.list_id.clone(), open: is_open, settled_at: .Some(settled_at) })
+            },
+        }
+    }
+    end_write(mut s, write.list_id, !needs_sync)
+    if is_last && is_marked(s.tasks, write.list_id) { ask_for(mut s.tasks, write.list_id) }
+    send_writes(mut s)
+}
+
+priv fn next_write(t: TaskState, task_id: str) -> Option<u64> {
+    for i in 0..t.writes.len() { if t.writes[i].task.id == task_id { return .Some(i) } }
+    .None
+}
+
+priv fn drop_change(mut t: TaskState, task_id: str) {
+    for i in 0..t.changes.len() {
+        if t.changes[i].task.id == task_id { let _ = try t.changes.remove(i); return }
+    }
+}
+
+/// Keep the entries in the order of the completes, so that an undo always takes the newest one.
+priv fn add_undo(mut t: TaskState, move entry: UndoEntry) {
+    let at = t.undo.len()
+    while at > 0 && t.undo[at - 1].step > entry.step { at -= 1 }
+    let _ = try t.undo.insert(at, move entry)
+    if t.undo.len() > UNDO_LIMIT { let _ = try t.undo.remove(0) }
+}
+
+/// Show the last state that TickTick confirmed, until a sync brings the current one, and say why the write failed.
+priv fn revert_write(mut s: State, write: TaskWrite, error: bladetick.api.ApiError) needs { plugin.Store, plugin.Notify } {
+    let title = write.task.title()
+    if write.was_open {
+        put_task(mut s.tasks, write.list_id, write.task)
+        drop_undo(mut s.tasks, write.task.id)
+    } else if write.reopen {
+        remove_task(mut s.tasks, write.task.id)
+        // The task is still done, so the user can try the undo again.
+        let now = s.tasks.next_step()
+        let refused_at: Option<u64> = if error is .Status { code } && code < 500 { .Some(now) } else { .None }
+        add_undo(mut s.tasks, UndoEntry { step: write.undoes, refused_at, list_id: write.list_id.clone(), task: write.task.clone() })
+    }
+    report_failure(mut s.tasks, "Could not ${if write.reopen { "reopen" } else { "complete" }} “$title”. ${error.message()}")
+}
+
+priv fn drop_undo(mut t: TaskState, task_id: str) {
+    let i = t.undo.len()
+    while i > 0 {
+        i -= 1
+        if t.undo[i].task.id == task_id { let _ = try t.undo.remove(i); return }
+    }
+}
+
+/// TickTick has created a task. Put it into the cache. False when only a sync can do that.
+pub fn keep_new_task(mut s: State, list_id: str, body: Vec<u8>) -> bool needs { plugin.Store } {
+    let task = bladetick.api.read_task_reply(body) ?? return false
+    if task.title().is_empty() { return false }
+    let i = list_index(s.tasks, list_id) ?? return false
+    let settled_at = s.tasks.next_step()
+    note_change(mut s.tasks, LocalChange { task: task.clone(), list_id: list_id.clone(), open: true, settled_at: .Some(settled_at) })
+    if !s.tasks.keeps_tasks && s.tasks.lists[i].is_saved() { return bladetick.store.append_to_list(list_id, task) }
+    // The rest of a save would overwrite the stored list, so the task goes into the tasks that it saves.
+    if !s.tasks.lists[i].loaded || s.tasks.lists[i].synced_ms == 0 { return false }
+    put_task(mut s.tasks, list_id, task)
+    true
+}

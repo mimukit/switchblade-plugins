@@ -1,0 +1,42 @@
+namespace bladetick.store
+
+/// The search in small steps, which must give the same answer as one long search.
+priv fn holds(text: str, word: str) -> bool {
+    let left: u64 = 1_000_000
+    let whole = search_text(text, word, 0, mut left)
+    let at: u64 = 0
+    while true {
+        let few = std.num.max(word.len(), 1) + 3
+        match search_text(text, word, at, mut few) {
+            .Paused { at: next } => { assert next >= at; at = next },
+            done => { assert done == whole; return done is .Found },
+        }
+    }
+    false
+}
+
+test "the search finds a word at every place of a text and ignores ASCII case" {
+    for size in [3u64, 15, 16, 17, 31, 40, 90] {
+        for at in 0..size {
+            let text = "${std.text.repeat("x", at)}aBc${std.text.repeat("y", size - at)}"
+            assert holds(text, "abc") && holds(text, "ABC") && holds(text, "bc") && !holds(text, "abd") && !holds(text, "acb")
+        }
+    }
+    assert holds("", "") && holds("a", "") && !holds("", "a") && !holds("ab", "abc")
+    assert holds("[0]", "[") && !holds("{0}", "[") && !holds("p", "0") && !holds("@", "`")
+}
+
+test "the search agrees with the standard library on random texts" {
+    let letters: Vec<str> = ["a", "A", "b", " ", "না", "ই", "é"]
+    let found: u64 = 0
+    for i in 0..3_000 {
+        let text: str = ""
+        let word: str = ""
+        for k in 0..(std.rand.splitmix_word(1, i) % 50) { text.push(letters[std.rand.splitmix_word(i, k) % letters.len()]) }
+        for k in 0..(1 + std.rand.splitmix_word(2, i) % 4) { word.push(letters[std.rand.splitmix_word(i + 9_000, k) % letters.len()]) }
+        let expected = (try std.text.find_fold_from(text, word, 0)) is .Ok(_)
+        assert holds(text, word) == expected
+        if expected { found += 1 }
+    }
+    assert found > 300 && found < 2_700
+}

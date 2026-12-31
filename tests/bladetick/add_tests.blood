@@ -1,0 +1,695 @@
+/// The Add Task command in the launcher model, with the real fuel limits.
+namespace bladetick_harness
+
+priv const EXAMPLE: str = "call bank tomorrow 3pm !high #admin ~\"bladetick test\""
+priv const EXAMPLE_BODY: str = "{\"title\":\"call bank\",\"projectId\":\"p2\",\"isAllDay\":false,\"dueDate\":\"2026-10-08T15:00:00.000+0600\",\"startDate\":\"2026-10-08T15:00:00.000+0600\",\"timeZone\":\"Etc/GMT-6\",\"reminders\":[\"TRIGGER:PT0S\"],\"priority\":5,\"tags\":[\"admin\"]}"
+priv const NEW_LISTS: str = "[{\"id\":\"n1\",\"name\":\"Garden\",\"closed\":null},{\"id\":\"n2\",\"name\":\"Side projects\"}]"
+
+/// The text of a metadata row of the list item `id`, or "".
+priv fn row_fact(l: harness.Launcher, id: str, title: str) -> str {
+    let row = l.row(id) ?? return ""
+    for fact in row.metadata {
+        match fact {
+            .Label { title: name, text, .. } => if name == title { return text.clone() },
+            .Tags { title: name, tags } => if name == title { return std.text.join(tags, ",") },
+            _ => (),
+        }
+    }
+    ""
+}
+
+priv fn preview_title(l: harness.Launcher) -> str {
+    match l.row("preview") { .Some(row) => row.title.clone(), .None => "" }
+}
+
+priv fn within_limits(l: harness.Launcher) -> bool {
+    l.trap == "" && l.event_fuel < 5_000_000 && l.view_fuel < 2_000_000
+}
+
+test "the example line previews every field and sends the exact body" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        assert l.view is .List(list) && list.sections.is_empty() && list.empty is .Some(_)
+        l.type_text(EXAMPLE)
+        assert l.selected_id() == "preview"
+        assert preview_title(l) == "call bank"
+        assert row_fact(l, "preview", "Title") == "call bank"
+        assert row_fact(l, "preview", "Date") == "Tomorrow"
+        assert row_fact(l, "preview", "Time") == "3:00 PM"
+        assert row_fact(l, "preview", "Priority") == "High"
+        assert row_fact(l, "preview", "List") == "bladetick test"
+        assert row_fact(l, "preview", "Tags") == "admin"
+        assert row_fact(l, "preview", "Reminder") == "On time"
+        l.press("enter")
+        assert l.requests.len() == 1
+        let r = l.requests[0].clone()
+        assert r.method == "POST"
+        assert r.url == "https://api.ticktick.com/open/v1/task"
+        assert r.header("Authorization") == "Bearer tp_synthetic_token_123"
+        assert r.header("Content-Type") == "application/json"
+        assert r.body == EXAMPLE_BODY
+        assert !l.hidden && l.toasts.is_empty()
+        assert l.view is .List(list) && list.loading
+        l.reply(r.id, 200, "{\"id\":\"t1\"}")
+        assert l.hidden
+        assert l.toasts == ["Added: call bank"]
+        assert within_limits(l)
+    }
+}
+
+test "the preview shows a range, a repeat, a reminder and a checklist" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("sync every mon 2pm-4pm remind 30m :: milk; eggs")
+        assert row_fact(l, "preview", "Date") == "Mon"
+        assert row_fact(l, "preview", "Time") == "2:00 PM to 4:00 PM"
+        assert row_fact(l, "preview", "Repeat") == "Every Mon"
+        assert row_fact(l, "preview", "Reminder") == "30m before"
+        assert row_fact(l, "preview", "Checklist") == "milk; eggs"
+        assert row_fact(l, "preview", "List") == "Inbox"
+        l.press("enter")
+        let body = l.requests[0].body.clone()
+        assert body.contains("\"startDate\":\"2026-10-12T14:00:00.000+0600\"") && body.contains("\"dueDate\":\"2026-10-12T16:00:00.000+0600\"")
+        assert body.contains("\"repeatFlag\":\"RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO\"")
+        assert body.contains("\"reminders\":[\"TRIGGER:-PT30M\"]")
+        assert body.contains("\"kind\":\"CHECKLIST\"") && !body.contains("projectId")
+        // Two IDs of 24 characters that differ.
+        let parts = body.split("{\"id\":\"")
+        assert parts.len() == 3
+        assert parts[1][24..25] == "\"" && parts[1][0..24] != parts[2][0..24]
+    }
+}
+
+test "a task without date words is due today" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("tidy desk")
+        assert row_fact(l, "preview", "Date") == "Today"
+        l.press("enter")
+        assert l.requests[0].body == "{\"title\":\"tidy desk\",\"isAllDay\":true,\"dueDate\":\"2026-10-07T00:00:00.000+0600\",\"startDate\":\"2026-10-07T00:00:00.000+0600\",\"timeZone\":\"Etc/GMT-6\"}"
+    }
+}
+
+test "a failed add keeps the text and shows the error" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text(EXAMPLE)
+        for key in ["enter", "cmd+enter"] {
+            l.press(key)
+            l.reply(l.requests[0].id, 429, "")
+            assert l.error().contains("Wait one minute")
+            assert !l.error().contains("may have been added")
+            assert l.query == EXAMPLE && preview_title(l) == "call bank"
+            assert !l.hidden && l.toasts.is_empty() && l.requests.is_empty()
+        }
+        // The user can try again with the same text.
+        l.press("enter")
+        assert l.requests[0].body == EXAMPLE_BODY
+        l.type_text("other")
+        assert l.error() == ""
+    }
+}
+
+test "cmd+enter adds once and keeps the window open until the text changes" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text(EXAMPLE)
+        l.press("cmd+enter")
+        l.press("cmd+enter")
+        l.press("enter")
+        assert l.requests.len() == 1
+        l.reply(l.requests[0].id, 200, "{\"id\":\"t1\"}")
+        assert !l.hidden
+        assert preview_title(l) == "Added: call bank"
+        l.press("cmd+enter")
+        l.press("enter")
+        l.menu("add")
+        assert l.requests.is_empty()
+        assert l.toasts == ["Added: call bank"]
+        l.type_text("buy milk")
+        l.press("cmd+enter")
+        assert l.requests.len() == 1 && l.requests[0].body.contains("buy milk")
+    }
+}
+
+test "after an Enter add, the same text in the reopened window adds nothing" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk")
+        l.press("enter")
+        l.reply(l.requests[0].id, 200, "")
+        assert l.hidden
+        l.send(.Suspend)
+        l.send(.Resume)
+        l.send(.Query { text: "buy milk", composing: false })
+        l.press("enter")
+        l.press("cmd+enter")
+        assert l.requests.is_empty()
+        assert preview_title(l) == "Added: buy milk"
+    }
+}
+
+test "an add without a reply is not sent again and says that the task may exist" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk")
+        let kinds: Vec<plugin.ErrorKind> = [.Timeout, .Network]
+        for kind in kinds {
+            l.press("enter")
+            l.fail_request(l.requests[0].id, kind, "HTTP request failed")
+            assert l.requests.is_empty()
+            assert l.error().contains("may have been added")
+            assert !l.hidden && l.query == "buy milk"
+        }
+        l.press("enter")
+        l.reply(l.requests[0].id, 502, "")
+        assert l.error().contains("HTTP 502") && l.error().contains("may have been added")
+        l.press("enter")
+        l.fail_request(l.requests[0].id, .Network, "HTTP request failed to start")
+        assert !l.error().contains("may have been added")
+    }
+}
+
+test "a reply that arrives after the text has changed leaves the new text alone" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk")
+        l.press("enter")
+        l.type_text("buy eggs")
+        l.press("enter")
+        assert l.requests.len() == 1
+        l.reply(l.requests[0].id, 200, "")
+        // Enter closes the window. The new text is there when it opens again.
+        assert l.hidden
+        assert l.toasts == ["Added: buy milk"]
+        assert preview_title(l) == "buy eggs"
+        l.press("enter")
+        assert l.requests[0].body.contains("buy eggs")
+        l.type_text("buy tea")
+        l.reply(l.requests[0].id, 429, "")
+        assert l.error().contains("“buy eggs”")
+    }
+}
+
+test "cmd+shift+d keeps the date words, and an add turns it off" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("read tomorrow never dies #book")
+        assert preview_title(l) == "read never dies"
+        l.press("cmd+shift+d")
+        assert preview_title(l) == "read tomorrow never dies"
+        assert row_fact(l, "preview", "Date") == "Today"
+        l.press("cmd+shift+d")
+        assert preview_title(l) == "read never dies"
+        l.press("cmd+shift+d")
+        l.press("cmd+enter")
+        assert l.requests[0].body.contains("\"title\":\"read tomorrow never dies\"")
+        l.reply(l.requests[0].id, 200, "")
+        l.type_text("call tomorrow")
+        assert preview_title(l) == "call"
+    }
+}
+
+test "Tab completes the list or the tag at the end of the text" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk ~")
+        assert l.row_ids() == ["preview", "list:inbox", "list:p1", "list:p2", "list:p4"]
+        l.type_text("buy milk ~BLA")
+        assert l.row_ids() == ["preview", "list:p2"]
+        l.press("tab")
+        assert l.query == "buy milk ~\"bladetick test\" "
+        assert row_fact(l, "preview", "List") == "bladetick test"
+        assert l.row_ids() == ["preview"]
+        l.type_text("buy milk #")
+        l.press("down")
+        l.press("down")
+        assert l.selected_id() == "tag:home"
+        assert row_fact(l, "tag:home", "Tags") == "home"
+        l.press("tab")
+        assert l.query == "buy milk #home "
+    }
+}
+
+test "Enter on a suggestion adds the task with that suggestion" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk ~wo")
+        l.press("down")
+        assert l.selected_id() == "list:p4"
+        l.press("cmd+enter")
+        assert l.requests[0].body.contains("\"projectId\":\"p4\"") && l.requests[0].body.contains("\"title\":\"buy milk\"")
+        l.reply(l.requests[0].id, 200, "")
+        l.press("enter")
+        assert l.requests.is_empty()
+        // Tab during the wait writes the same task into the box.
+        l.type_text("buy tea ~wo")
+        l.press("down")
+        l.press("cmd+enter")
+        l.press("tab")
+        assert l.query == "buy tea ~Work "
+        l.reply(l.requests[0].id, 200, "")
+        l.press("enter")
+        assert l.requests.is_empty() && preview_title(l) == "Added: buy tea"
+        // The action names its row, also when no Select event came before it.
+        l.type_text("buy tea #ho")
+        l.send(.Action { id: "add", item_id: "tag:home" })
+        assert l.requests[0].body.contains("\"tags\":[\"home\"]")
+    }
+}
+
+test "an unknown list and an empty title add nothing" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk ~zzz")
+        assert l.row("preview") is .Some(row) && row.subtitle.contains("No list matches “zzz”")
+        l.press("enter")
+        assert l.error().contains("No list matches “zzz”")
+        l.type_text("buy milk ~old")
+        l.press("enter")
+        assert l.error().contains("No list matches “old”")
+        l.type_text("tomorrow #home")
+        l.press("enter")
+        assert l.error().contains("Type a title")
+        l.type_text("")
+        assert l.error() == ""
+        l.press("enter")
+        assert l.requests.is_empty() && !l.hidden
+        l.type_text("buy milk ~inbox")
+        l.press("enter")
+        assert l.requests.len() == 1 && !l.requests[0].body.contains("projectId")
+    }
+}
+
+test "the argument is the text while the search box is empty, until it is added" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add(add_disk(0), " call bank fri ")
+        assert preview_title(l) == "call bank"
+        assert row_fact(l, "preview", "Date") == "Fri"
+        l.type_text("x")
+        assert preview_title(l) == "x"
+        l.press("escape")
+        assert preview_title(l) == "call bank"
+        l.press("cmd+enter")
+        l.reply(l.requests[0].id, 200, "")
+        assert preview_title(l) == "Added: call bank"
+        l.press("enter")
+        assert l.requests.is_empty()
+        l.type_text("y")
+        l.press("escape")
+        assert l.row_ids().is_empty()
+
+        // The same when the text changes before the reply.
+        let late = open_add(add_disk(0), "call bank")
+        late.press("cmd+enter")
+        late.type_text("z")
+        late.reply(late.requests[0].id, 200, "")
+        late.press("escape")
+        assert late.row_ids().is_empty()
+    }
+}
+
+test "an add forgets the argument, also after Tab and after other text" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add(add_disk(0), "buy milk ~Wo")
+        l.press("tab")
+        assert l.query == "buy milk ~Work "
+        l.press("cmd+enter")
+        l.reply(l.requests[0].id, 200, "")
+        l.press("escape")
+        l.press("enter")
+        assert l.row_ids().is_empty() && l.requests.is_empty()
+
+        let other = open_add(add_disk(0), "buy milk")
+        other.type_text("buy eggs")
+        other.press("cmd+enter")
+        other.reply(other.requests[0].id, 200, "")
+        other.press("escape")
+        assert other.row_ids().is_empty()
+    }
+}
+
+test "a late reply leaves the date switch of the next text alone" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk")
+        l.press("cmd+enter")
+        l.type_text("read tomorrow never dies")
+        l.press("cmd+shift+d")
+        l.reply(l.requests[0].id, 200, "")
+        assert preview_title(l) == "read tomorrow never dies"
+        l.press("cmd+enter")
+        assert l.requests[0].body.contains("\"title\":\"read tomorrow never dies\"")
+        // The switch belongs to the text that was sent, so the next text starts without it.
+        l.type_text("call tomorrow")
+        assert preview_title(l) == "call"
+    }
+}
+
+test "a failed add whose text is gone stays in a row, and Tab brings it back" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text(EXAMPLE)
+        l.press("cmd+shift+d")
+        l.press("cmd+enter")
+        l.type_text("b")
+        l.reply(l.requests[0].id, 500, "")
+        assert l.row_ids() == ["preview", "failed:1"]
+        assert l.selected_id() == "preview" && preview_title(l) == "b"
+        assert l.row("failed:1") is .Some(row) && row.title == "call bank tomorrow 3pm" && row.subtitle.contains("may have been added")
+        // It stays while the user goes on, also with an empty search box.
+        l.type_text("buy eggs")
+        l.press("cmd+enter")
+        l.reply(l.requests[0].id, 200, "")
+        assert l.row_ids() == ["preview", "failed:1"]
+        l.press("escape")
+        assert l.row_ids() == ["failed:1"] && l.selected_id() == "failed:1"
+        l.press("tab")
+        assert l.query == EXAMPLE && l.row_ids() == ["preview"]
+        assert preview_title(l) == "call bank tomorrow 3pm"
+        assert l.error().contains("may have been added")
+        assert l.requests.is_empty()
+    }
+}
+
+test "Enter on a failed row sends the same task again" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text(EXAMPLE)
+        l.press("cmd+enter")
+        l.type_text("buy eggs")
+        l.reply(l.requests[0].id, 429, "")
+        l.press("down")
+        l.press("enter")
+        l.press("enter")
+        assert l.requests.len() == 1 && l.requests[0].body == EXAMPLE_BODY
+        assert l.row_ids() == ["preview"]
+        // A second failure keeps it, and two failures have two rows.
+        l.reply(l.requests[0].id, 429, "")
+        l.press("cmd+enter")
+        l.type_text("c")
+        l.fail_request(l.requests[0].id, .Timeout, "HTTP request timed out")
+        assert l.row_ids() == ["preview", "failed:2", "failed:3"]
+        l.press("down")
+        l.press("enter")
+        l.reply(l.requests[0].id, 200, "")
+        assert l.toasts == ["Added: call bank"] && !l.hidden
+        assert l.row_ids() == ["preview", "failed:3"]
+        assert preview_title(l) == "c"
+        l.press("down")
+        l.menu("dismiss-add")
+        assert l.row_ids() == ["preview"] && l.requests.is_empty()
+    }
+}
+
+test "a new sign-in keeps the text of the add that it cancels" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk")
+        l.press("cmd+enter")
+        l.type_text("b")
+        l.press("cmd+shift+u")
+        l.press("enter")
+        l.submit([("token", "tp_other"), ("offset", "+06:00")])
+        l.reply(l.requests[1].id, 200, NEW_LISTS)
+        assert l.row("failed:1") is .Some(row) && row.title == "buy milk" && row.subtitle.contains("may have been added")
+    }
+}
+
+/// A signed-in disk with these open lists, as (ID, name in JSON).
+priv fn disk_with_lists(lists: Vec<(str, str)>) -> harness.Disk {
+    let rows: Vec<str> = []
+    for list in lists { rows.push("{\"id\":\"${list.0}\",\"name\":\"${list.1}\"}") }
+    harness.Disk.of(
+        [("account/offset", "+06:00"), ("cache/lists", "{\"synced_ms\":$ADD_NOW_MS,\"lists\":[${std.text.join(rows, ",")}],\"tags\":[]}")],
+        [("token", "tp_synthetic_token_123")],
+    )
+}
+
+test "a suggestion sends its own list, also when another list has the same name" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let disk = disk_with_lists([
+            ("w1", "Work"), ("w2", "Work"), ("s1", "Side projects"), ("s2", "Side-projects"), ("i1", "Inbox"),
+            ("b1", "ends in \\\\"), ("c1", "a::b"), ("c2", "ab"), ("q1", "say \\\"hi\\\""),
+        ])
+        let cases: Vec<(str, str)> = [
+            ("wo", "w1"), ("wo", "w2"), ("side", "s1"), ("side", "s2"), ("inb", "i1"), ("ends", "b1"), ("a:", "c1"), ("say", "q1"),
+        ]
+        for c in cases {
+            for use_tab in [false, true] {
+                let l = open_add(disk, "")
+                l.type_text("buy milk ~${c.0}")
+                while l.selected_id() != "list:${c.1}" {
+                    let before = l.selected_id()
+                    l.press("down")
+                    assert l.selected_id() != before
+                }
+                if use_tab {
+                    l.press("tab")
+                    // The list stays while the user types on.
+                    l.type_text("${l.query}fri")
+                }
+                l.press("cmd+enter")
+                assert l.requests.len() == 1
+                assert "${c.1}: ${l.requests[0].body}".contains("${c.1}: {\"title\":\"buy milk\",\"projectId\":\"${c.1}\"")
+                // The list also stays with a failed add.
+                l.type_text("b")
+                l.reply(l.requests[0].id, 429, "")
+                l.press("down")
+                l.press("tab")
+                l.press("cmd+enter")
+                assert l.requests[0].body.contains("\"projectId\":\"${c.1}\"")
+            }
+        }
+        // Another name ends the choice.
+        let l = open_add(disk, "")
+        l.type_text("a ~wo")
+        l.press("down")
+        l.press("down")
+        l.press("tab")
+        l.type_text("a ~Wor")
+        l.type_text("a ~Work ")
+        l.press("cmd+enter")
+        assert l.requests[0].body.contains("\"projectId\":\"w1\"")
+        // The Inbox row stays the Inbox.
+        l.type_text("b ~inb")
+        l.press("tab")
+        l.reply(l.requests[0].id, 200, "")
+        l.press("cmd+enter")
+        assert !l.requests[0].body.contains("projectId")
+    }
+}
+
+/// `count` lists as TickTick sends them.
+priv fn lists_reply(count: u64) -> str {
+    let rows: Vec<str> = []
+    for i in 0..count {
+        rows.push("{\"id\":\"6226ff9877acee87727f6b${100 + i}\",\"name\":\"Synthetic work list $i\",\"color\":\"#F18181\",\"closed\":false,\"groupId\":\"6436176a47fd2e05f26ef56e\",\"viewMode\":\"list\",\"permission\":\"write\",\"kind\":\"TASK\"}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// A line of `size` bytes, or of the most words that the plugin reads, made of `unit`.
+priv fn line_of(size: u64, unit: str, tail: str) -> str {
+    let words: u64 = 0
+    for i in 0..unit.len() { if unit.byte(i) == ' ' || unit.byte(i) == ';' { words += 1 } }
+    let count = (size - tail.len()) / unit.len()
+    if words > 0 { count = std.num.min(count, 290 / words) }
+    "${std.text.repeat(unit, count)}$tail"
+}
+
+test "suggestions for a long text stay inside the fuel limit of a view" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let lists: Vec<(str, str)> = []
+        for i in 0..8u64 { lists.push(("l$i", "Work $i ${std.text.repeat("ম", 40)}")) }
+        let disk = disk_with_lists(lists)
+        for unit in ["মায়েরজন্যদুধ ", "abcdefghijklmnopqrstu ", "ম", "a", "#ab ", "; b"] {
+            // The shorter lines have more suggestions.
+            for size in [1_300u64, 2_800, 5_800] {
+                for tail in [" ~wo", " #x #y !high :: a; b ~wo"] {
+                    let l = open_add(disk, "")
+                    // Failed rows carry whole lines too.
+                    for i in 0..4u64 {
+                        l.type_text(line_of(size, unit, " $i"))
+                        l.press("cmd+enter")
+                        l.type_text(line_of(size, unit, tail))
+                        if !l.requests.is_empty() { l.reply(l.requests[0].id, 500, "") }
+                    }
+                    assert l.row_ids().len() > 2 || l.trap != ""
+                    for i in 0..3u64 {
+                        l.press("down")
+                        assert "$unit $size ${l.view_fuel} ${l.trap}: ${within_limits(l)}" == "$unit $size ${l.view_fuel} : true"
+                    }
+                }
+            }
+        }
+        // A short text has all the suggestions.
+        let l = open_add(disk, "a ~wo")
+        assert l.row_ids().len() == 9
+    }
+}
+
+test "a large reply with a long text stays inside the fuel limit of an event" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let units: Vec<str> = ["every ", "mon ", "one more word ", "at 9 ", "\"", "#a#", "fri to ", "oct "]
+        for unit in units {
+            let line = line_of(6_000, unit, " tomorrow 3pm ~w")
+            // The minute changes while the lists load.
+            let l = open_add(add_disk(600_001), "")
+            l.type_text(line)
+            l.now_ms += 60_000
+            l.reply(l.requests[1].id, 200, "[]")
+            l.now_ms += 60_000
+            l.reply(l.requests[0].id, 200, lists_reply(150))
+            assert "$unit ${l.event_fuel} ${l.trap}: ${within_limits(l)}" == "$unit ${l.event_fuel} : true"
+            if l.yielded { l.send(.Continue) }
+            l.press("cmd+enter")
+            l.now_ms += 60_000
+            l.press("cmd+shift+d")
+            assert "$unit ${l.event_fuel} ${l.trap}: ${within_limits(l)}" == "$unit ${l.event_fuel} : true"
+
+            // The sign-in counts the lists, then reads the argument.
+            let signed_out = open_add(harness.Disk.empty(), line)
+            signed_out.submit([("token", "tp_synthetic_token_123"), ("offset", "+06:00")])
+            signed_out.reply(signed_out.requests[0].id, 200, lists_reply(150))
+            assert "$unit ${signed_out.event_fuel} ${signed_out.trap}: ${within_limits(signed_out)}" == "$unit ${signed_out.event_fuel} : true"
+        }
+        // Many long names take several turns.
+        let rows: Vec<str> = []
+        for i in 0..240u64 { rows.push("{\"id\":\"i$i\",\"name\":\"$i ${std.text.repeat("É", 45)}\"}") }
+        let many = open_add(add_disk(600_001), "")
+        many.type_text("${std.text.repeat("one more word ", 90)} ~ÉZ")
+        many.reply(many.requests[0].id, 200, "[${std.text.join(rows, ",")}]")
+        let turns: u64 = 0
+        while many.yielded && turns < 9 { many.yielded = false; many.send(.Continue); turns += 1 }
+        assert many.trap == "" && turns > 0 && turns < 9
+        assert many.row("preview") is .Some(row) && row.subtitle.contains("No list matches")
+        many.type_text("a ~239")
+        assert many.row_ids() == ["preview", "list:i239"] && row_fact(many, "preview", "List").starts_with("239 ")
+        assert within_limits(many)
+
+        // The text is read in the next turn, and never sent before that.
+        let l = open_add(harness.Disk.empty(), line_of(6_000, "onemoreeverylongerword ", " tomorrow 3pm"))
+        l.submit([("token", "tp_synthetic_token_123"), ("offset", "+06:00")])
+        l.reply(l.requests[0].id, 200, lists_reply(150))
+        assert l.yielded
+        l.send(.Continue)
+        assert row_fact(l, "preview", "Time") == "3:00 PM"
+        // Enter with the most lists and a line that was not read in this minute.
+        l.now_ms += 60_000
+        l.reply(l.requests[0].id, 200, lists_reply(170))
+        // Switchblade draws a frame before the next key.
+        l.run_frames()
+        l.now_ms += 60_000
+        l.press("cmd+enter")
+        assert within_limits(l)
+        assert l.requests[l.requests.len() - 1].method == "POST"
+    }
+}
+
+test "fresh lists send nothing, and old or missing lists are fetched and stored" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        assert open_add(add_disk(600_000), "").requests.is_empty()
+        let missing = harness.Disk.of([("account/offset", "+06:00")], [("token", "tp_synthetic_token_123")])
+        for disk in [add_disk(600_001), missing] {
+            let l = open_add(disk, "")
+            assert l.requests.len() == 2
+            assert l.requests[0].url == "https://api.ticktick.com/open/v1/project"
+            assert l.requests[1].url == "https://api.ticktick.com/open/v1/tag"
+            l.type_text("a ~gar")
+            l.reply(l.requests[1].id, 200, "[{\"name\":\"new\",\"label\":\"New\"}]")
+            l.reply(l.requests[0].id, 200, NEW_LISTS)
+            assert l.row_ids() == ["preview", "list:n1"]
+            assert row_fact(l, "preview", "List") == "Garden"
+            assert within_limits(l)
+            let next = open_add(l.close(), "a #")
+            assert next.requests.is_empty()
+            assert next.row_ids() == ["preview", "tag:new"]
+        }
+    }
+}
+
+test "a failed fetch of the lists matters only when the text names a list" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add(harness.Disk.of([("account/offset", "+06:00")], [("token", "tp_synthetic_token_123")]), "")
+        l.type_text("buy milk ~work")
+        l.press("enter")
+        assert l.error().contains("still loading")
+        l.reply(l.requests[1].id, 500, "")
+        l.reply(l.requests[0].id, 401, "")
+        l.press("enter")
+        assert l.error().contains("Token rejected")
+        l.type_text("buy milk")
+        assert l.error() == ""
+        l.press("cmd+r")
+        assert l.requests.len() == 2
+        l.press("enter")
+        assert l.requests.len() == 3
+        assert l.requests[2].method == "POST"
+    }
+}
+
+test "signed out, the add command asks for the sign-in, then shows the task" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add(harness.Disk.empty(), "call bank fri")
+        assert l.view is .Form(form) && !form.can_go_back
+        l.submit([("token", "tp_synthetic_token_123"), ("offset", "+06:00")])
+        l.reply(l.requests[0].id, 200, NEW_LISTS)
+        assert preview_title(l) == "call bank"
+        assert l.requests.len() == 2
+        l.press("enter")
+        assert l.requests[2].body.contains("2026-10-09T00:00:00.000+0600")
+    }
+}
+
+test "Account opens above Add Task, and a new sign-in reports the add that it cancels" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_add_ready()
+        l.type_text("buy milk")
+        l.press("cmd+shift+u")
+        assert l.fact("UTC offset") == "+06:00"
+        l.press("escape")
+        assert preview_title(l) == "buy milk"
+        l.press("enter")
+        l.press("cmd+shift+u")
+        l.press("enter")
+        l.submit([("token", "tp_other"), ("offset", "+06:00")])
+        l.reply(l.requests[1].id, 200, NEW_LISTS)
+        assert preview_title(l) == "buy milk"
+        assert l.error().contains("may have been added")
+        for r in l.requests { assert r.method == "GET" }
+    }
+}
+
+test "a long text stays inside the fuel limits, and a longer one is refused" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let units: Vec<str> = [
+            "a ", "every ", "mon ", "at 9 ", "next ", "oct ", "1 ", "12-", "#t ", "#a#", "remind ", "~x ", "\"", "\\\"", "\\", "; ", "in 3 ", "a,", "fri to ",
+            "মা ", "x", "@", "last fri ", "2 to ", "every mon, ", "1/2/", "::;a", "\" ",
+        ]
+        // 6,000 bytes is the most that the plugin reads.
+        for size in [2_000u64, 6_000] {
+            for unit in units {
+                let tail = " tomorrow 3pm ~w"
+                let line = "${std.text.repeat(unit, (size - tail.len()) / unit.len())}$tail"
+                let l = open_add_ready()
+                l.type_text(line)
+                assert "$unit: ${l.trap}" == "$unit: "
+                l.press("cmd+enter")
+                l.press("cmd+shift+d")
+                assert "$unit ${l.event_fuel}: ${within_limits(l)}" == "$unit ${l.event_fuel}: true"
+            }
+        }
+        // 300 words of normal text are read and sent.
+        let l = open_add_ready()
+        l.type_text("${std.text.repeat("one more word of this task ", 49)}fri")
+        l.press("cmd+enter")
+        assert l.requests[0].body.contains("2026-10-09T00:00:00.000+0600")
+        l.reply(l.requests[0].id, 200, "")
+        l.type_text(std.text.repeat("word ", 20_000))
+        assert preview_title(l).contains("too long")
+        l.press("enter")
+        assert l.requests.is_empty() && l.error().contains("too long")
+        assert within_limits(l)
+    }
+}

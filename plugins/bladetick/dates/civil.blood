@@ -1,0 +1,298 @@
+/// Calendar arithmetic, clock words and labels.
+///
+/// Adapted from Switchblade, commit 6a0637e: `src/calc/datetime.blood`, `src/calc/datetime_calc.blood`,
+/// `src/calc/datetime_zones.blood` and `src/input/text.blood`. Copyright (c) 2026 Anomaly, MIT License.
+/// The full notice is in the `LICENSE` file of this folder.
+///
+/// A day is a count of days since 1970-01-01. A local minute is `day * 1440 + minute of the day` on the
+/// clock of the user, so no function here needs the UTC offset except the ones that take it.
+namespace bladetick.dates
+
+pub const DAY_MIN: i64 = 1440
+
+@derive(Copy)
+pub struct DtNumber {
+    pub value: i64
+    pub digits: u64
+    pub end: u64
+}
+
+@derive(Copy)
+pub struct DtClock {
+    pub minutes: i64
+    pub end: u64
+    /// True when the text says am or pm.
+    pub meridiem: bool
+}
+
+/// The local minute of a Unix time in milliseconds.
+pub fn local_minute(epoch_ms: i64, offset_min: i64) -> i64 {
+    std.i64.div_floor(epoch_ms, 60_000) + offset_min
+}
+
+pub fn day_of(local_min: i64) -> i64 { std.i64.div_floor(local_min, DAY_MIN) }
+
+/// Howard Hinnant's civil_from_days: days since 1970-01-01 to (year, month 1..12, day 1..31).
+pub fn civil_from_days(z: i64) -> (i64, u64, u64) {
+    let zz: i64 = z + 719468
+    let era: i64 = (if zz >= 0 { zz } else { zz - 146096 }) / 146097
+    let doe: i64 = zz - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = if m <= 2 { y + 1 } else { y }
+    (year, m.to_u64(), d.to_u64())
+}
+
+/// Howard Hinnant's days_from_civil: (year, month 1..12, day 1..31) to days since 1970-01-01.
+pub fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
+    let yy: i64 = if m <= 2 { y - 1 } else { y }
+    let era: i64 = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe: i64 = yy - era * 400
+    let mi: i64 = m.to_i64()
+    let mp: i64 = if mi > 2 { mi - 3 } else { mi + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + d.to_i64() - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Day of the week for days since 1970-01-01, 0 = Sunday.
+pub fn weekday_index(z: i64) -> u64 {
+    std.i64.rem_floor(z + 4, 7).to_u64()
+}
+
+priv const WEEKDAY_SHORT: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const MONTH_SHORT: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn days_in_month(y: i64, m: u64) -> u64 {
+    let start: i64 = days_from_civil(y, m, 1)
+    let next: i64 = if m >= 12 { days_from_civil(y + 1, 1, 1) } else { days_from_civil(y, m + 1, 1) }
+    (next - start).to_u64()
+}
+
+pub fn dt_valid_date(y: i64, m: u64, d: u64) -> bool {
+    y >= 1 && y <= 9999 && m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(y, m)
+}
+
+/// Move a day by whole months, clamping the day to the target month's length.
+pub fn dt_add_months(day: i64, months: i64) -> i64 {
+    let (y, m, d) = civil_from_days(day)
+    let total: i64 = y * 12 + m.to_i64() - 1 + months
+    let ny: i64 = std.i64.div_floor(total, 12)
+    let nm: u64 = (std.i64.rem_floor(total, 12) + 1).to_u64()
+    days_from_civil(ny, nm, std.num.min(d, days_in_month(ny, nm)))
+}
+
+pub fn dt_month_from_name(word: str) -> Option<u64> {
+    match word {
+        "jan" | "january" => .Some(1)
+        "feb" | "february" => .Some(2)
+        "mar" | "march" => .Some(3)
+        "apr" | "april" => .Some(4)
+        "may" => .Some(5)
+        "jun" | "june" => .Some(6)
+        "jul" | "july" => .Some(7)
+        "aug" | "august" => .Some(8)
+        "sep" | "sept" | "september" => .Some(9)
+        "oct" | "october" => .Some(10)
+        "nov" | "november" => .Some(11)
+        "dec" | "december" => .Some(12)
+        _ => .None
+    }
+}
+
+/// The weekday a word names, 0 = Sunday.
+pub fn dt_weekday_from_name(w: str) -> Option<u64> {
+    match w {
+        "sun" | "sunday" => .Some(0),
+        "mon" | "monday" => .Some(1),
+        "tue" | "tues" | "tuesday" => .Some(2),
+        "wed" | "weds" | "wednesday" => .Some(3),
+        "thu" | "thur" | "thurs" | "thursday" => .Some(4),
+        "fri" | "friday" => .Some(5),
+        "sat" | "saturday" => .Some(6),
+        _ => .None,
+    }
+}
+
+/// Read up to 18 digits at the offset; None when there is no digit or the run is longer.
+pub fn dt_parse_digits(s: str, at: u64) -> Option<DtNumber> {
+    let i: u64 = at
+    let value: i64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+        if i - at < 18 { value = value * 10 + (s.byte(i) - '0').to_i64() }
+        i = i + 1
+    }
+    let digits: u64 = i - at
+    if digits == 0 || digits > 18 { return .None }
+    .Some(DtNumber { value, digits, end: i })
+}
+
+/// The whole string as an unsigned integer, or None when anything else is in it.
+pub fn dt_whole_number(s: str) -> Option<DtNumber> {
+    let num = dt_parse_digits(s, 0) ?? return .None
+    if num.end != s.len() { return .None }
+    .Some(num)
+}
+
+/// "12", "1st", "22nd" as a day of a month.
+pub fn dt_parse_ordinal_day(w: str) -> Option<u64> {
+    let num = dt_parse_digits(w, 0) ?? return .None
+    if num.digits > 2 || num.value < 1 || num.value > 31 { return .None }
+    let sfx = w[num.end..w.len()]
+    if sfx == "" || sfx == "st" || sfx == "nd" || sfx == "rd" || sfx == "th" {
+        .Some(num.value.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn dt_two_digits(s: str, at: u64) -> Option<i64> {
+    if at + 1 < s.len() && std.text.is_ascii_digit(s.byte(at)) && std.text.is_ascii_digit(s.byte(at + 1)) {
+        return .Some((s.byte(at) - '0').to_i64() * 10 + (s.byte(at + 1) - '0').to_i64())
+    }
+    .None
+}
+
+/// "3pm", "3:30pm", "14:30" or "09:00" at the start of the text, as a minute of the day.
+pub fn dt_parse_clock(s: str) -> Option<DtClock> {
+    let num = dt_parse_digits(s, 0) ?? return .None
+    if num.digits > 2 { return .None }
+    let h: i64 = num.value
+    let i: u64 = num.end
+    let minute: i64 = 0
+    let colon: bool = false
+    if i < s.len() && s.byte(i) == ':' {
+        minute = dt_two_digits(s, i + 1) ?? return .None
+        colon = true
+        i = i + 3
+        if i < s.len() && std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    if minute > 59 { return .None }
+    if i + 2 == s.len() && s.byte(i + 1) == 'm' && (s.byte(i) == 'a' || s.byte(i) == 'p') {
+        if h < 1 || h > 12 { return .None }
+        let h24: i64 = (h % 12) + (if s.byte(i) == 'p' { 12 } else { 0 })
+        return .Some(DtClock { minutes: h24 * 60 + minute, end: i + 2, meridiem: true })
+    }
+    if !colon || h > 23 || i < s.len() { return .None }
+    .Some(DtClock { minutes: h * 60 + minute, end: i, meridiem: false })
+}
+
+/// "YYYY-MM-DD", validated.
+pub fn dt_parse_iso_date(s: str) -> Option<i64> {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let y = dt_whole_number(s[0..4]) ?? return .None
+    let m = dt_two_digits(s, 5) ?? return .None
+    let d = dt_two_digits(s, 8) ?? return .None
+    if !dt_valid_date(y.value, m.to_u64(), d.to_u64()) { return .None }
+    .Some(days_from_civil(y.value, m.to_u64(), d.to_u64()))
+}
+
+priv fn dt_pad4(y: i64) -> str {
+    if y < 10 { "000$y" } else if y < 100 { "00$y" } else if y < 1000 { "0$y" } else { "$y" }
+}
+
+/// "3:05 PM" for a minute of the day.
+priv fn dt_clock12(minute_of_day: i64) -> str {
+    let h = minute_of_day / 60
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    let ap = if h < 12 { "AM" } else { "PM" }
+    "$h12:${two_digits(minute_of_day % 60)} $ap"
+}
+
+/// "Today", "Tomorrow", "Fri" or "Oct 12", and the year when it is not the current one.
+pub fn day_label(z: i64, today: i64) -> str {
+    let diff = z - today
+    if diff == 0 { return "Today" }
+    if diff == 1 { return "Tomorrow" }
+    if diff == -1 { return "Yesterday" }
+    if diff > 1 && diff < 7 { return WEEKDAY_SHORT[weekday_index(z)] }
+    let (y, m, d) = civil_from_days(z)
+    let (this_year, _, _) = civil_from_days(today)
+    if y == this_year { "${MONTH_SHORT[m - 1]} $d" } else { "${MONTH_SHORT[m - 1]} $d, $y" }
+}
+
+/// "3:00 PM" for a local minute.
+pub fn time_label(local_min: i64) -> str {
+    dt_clock12(std.i64.rem_floor(local_min, DAY_MIN))
+}
+
+/// The TickTick form of a local minute: `2026-10-08T15:00:00.000+0600`.
+pub fn format_ticktick(local_min: i64, offset_min: i64) -> str {
+    let (y, m, d) = civil_from_days(day_of(local_min))
+    let minute = std.i64.rem_floor(local_min, DAY_MIN)
+    let offset = std.text.replace(format_offset(offset_min), ":", "")
+    "${dt_pad4(y)}-${two_digits(m.to_i64())}-${two_digits(d.to_i64())}T${two_digits(minute / 60)}:${two_digits(minute % 60)}:00.000$offset"
+}
+
+/// Read a TickTick time such as `2026-10-07T03:00:00.000+0000` as minutes since 1970 in UTC. The offset
+/// can also be `+00:00` or `Z`.
+pub fn parse_ticktick(text: str) -> Option<i64> {
+    if text.len() < 17 || text.byte(10) != 'T' || text.byte(13) != ':' { return .None }
+    let day = dt_parse_iso_date(text[0..10]) ?? return .None
+    let hour = dt_two_digits(text, 11) ?? return .None
+    let minute = dt_two_digits(text, 14) ?? return .None
+    if hour > 23 || minute > 59 { return .None }
+    let utc = day * DAY_MIN + hour * 60 + minute
+    let at: u64 = 16
+    while at < text.len() && text.byte(at) != '+' && text.byte(at) != '-' && text.byte(at) != 'Z' { at += 1 }
+    if at == text.len() { return .None }
+    if text.byte(at) == 'Z' { return if at + 1 == text.len() { .Some(utc) } else { .None } }
+    let hours = dt_two_digits(text, at + 1) ?? return .None
+    let minutes_at = if at + 3 < text.len() && text.byte(at + 3) == ':' { at + 4 } else { at + 3 }
+    let minutes = dt_two_digits(text, minutes_at) ?? return .None
+    if minutes_at + 2 != text.len() { return .None }
+    let offset = hours * 60 + minutes
+    .Some(if text.byte(at) == '+' { utc - offset } else { utc + offset })
+}
+
+/// The day of an all-day date. TickTick stores midnight in the zone of the task, which can differ from
+/// the zone of the user, so this takes the nearest midnight on the clock of the user.
+pub fn all_day_of(utc_min: i64, offset_min: i64) -> i64 { day_of(utc_min + offset_min + DAY_MIN / 2) }
+
+/// The IANA name of a zone that always has this offset, or "" when there is none. The names of the
+/// `Etc` area count hours west of UTC, so their sign is the opposite one: `Etc/GMT-6` is `+06:00`.
+pub fn zone_name(offset_min: i64) -> str {
+    if offset_min == 0 { return "UTC" }
+    if offset_min % 60 == 0 {
+        let hours = offset_min / 60
+        return if hours > 0 { "Etc/GMT-$hours" } else { "Etc/GMT+${0 - hours}" }
+    }
+    match offset_min {
+        210 => "Asia/Tehran",
+        270 => "Asia/Kabul",
+        330 => "Asia/Kolkata",
+        345 => "Asia/Kathmandu",
+        390 => "Asia/Yangon",
+        525 => "Australia/Eucla",
+        570 => "Australia/Darwin",
+        -570 => "Pacific/Marquesas",
+        _ => "",
+    }
+}
+
+/// A TickTick reminder in words: `TRIGGER:-PT30M` is "30 min before", and `TRIGGER:PT0S` is "On time".
+/// Text in another form stays as it is.
+pub fn reminder_label(trigger: str) -> str {
+    if !trigger.starts_with("TRIGGER:") { return trigger.clone() }
+    let at: u64 = 8
+    let before = at < trigger.len() && trigger.byte(at) == '-'
+    if before { at += 1 }
+    if at >= trigger.len() || trigger.byte(at) != 'P' { return trigger.clone() }
+    at += 1
+    let parts: Vec<str> = []
+    while at < trigger.len() {
+        if trigger.byte(at) == 'T' { at += 1; continue }
+        let num = dt_parse_digits(trigger, at) ?? return trigger.clone()
+        if num.end >= trigger.len() { return trigger.clone() }
+        let unit = match trigger.byte(num.end) { 'W' => "week", 'D' => "day", 'H' => "hour", 'M' => "min", 'S' => "", _ => return trigger.clone() }
+        at = num.end + 1
+        if num.value == 0 || unit.is_empty() { continue }
+        parts.push(if num.value == 1 || unit == "min" { "${num.value} $unit" } else { "${num.value} ${unit}s" })
+    }
+    if parts.is_empty() { return "On time" }
+    "${std.text.join(parts, " ")} ${if before { "before" } else { "after" }}"
+}

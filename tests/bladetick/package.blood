@@ -1,0 +1,11 @@
+/// Whole-plugin tests of bladetick.
+Package {
+    name: "bladetick_harness"
+    caps: []
+    test_caps: [.Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "harness" }
+        Dep { name: "plugin" }
+        Dep { name: "plugin.host" }
+    ]
+}

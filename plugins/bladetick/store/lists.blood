@@ -1,0 +1,52 @@
+/// The lists and tags of the account, as the plugin keeps them between two launches.
+///
+/// They share one key, so that one write updates them. `synced_ms` covers the lists and tags only. The
+/// tasks of each list have their own key and their own time, see `tasks.blood`.
+namespace bladetick.store
+
+pub const LISTS_KEY: str = "cache/lists"
+/// Older lists are fetched again when a screen that uses them opens.
+pub const MAX_AGE_MS: i64 = 10 * 60 * 1000
+
+/// The ID that TickTick accepts for the Inbox, whose real ID differs for each account.
+pub const INBOX_ID: str = "inbox"
+
+/// A TickTick list.
+@derive(Eq, std.Json)
+pub struct TickList {
+    pub id: str
+    pub name: str
+    pub closed: bool = false
+}
+
+pub fn inbox() -> TickList {
+    TickList { id: INBOX_ID, name: "Inbox" }
+}
+
+@derive(Eq, std.Json)
+pub struct ListCache {
+    /// When TickTick sent the lists. 0 means never.
+    pub synced_ms: i64 = 0
+    pub lists: Vec<TickList> = []
+    pub tags: Vec<str> = []
+}
+
+/// True when the lists are missing or old. A time in the future counts as old, because the clock of the
+/// Mac has changed.
+pub fn ListCache.is_old(cache: ListCache, now_ms: i64) -> bool {
+    is_old_time(cache.synced_ms, now_ms)
+}
+
+pub fn is_old_time(synced_ms: i64, now_ms: i64) -> bool {
+    synced_ms <= 0 || now_ms - synced_ms > MAX_AGE_MS || synced_ms > now_ms
+}
+
+/// The stored lists, or an empty cache when there is none that this version can read.
+pub fn load_lists() -> ListCache needs { plugin.Store } {
+    let .Ok(.Some(text)) = try plugin.Store.get_text(LISTS_KEY) else { return ListCache {} }
+    (try std.json.decode<ListCache>(text)).ok() ?? ListCache {}
+}
+
+pub fn save_lists(cache: ListCache) needs { plugin.Store } fails { plugin.Error } {
+    let _ = plugin.Store.set_text(LISTS_KEY, std.json.encode<ListCache>(cache))?
+}

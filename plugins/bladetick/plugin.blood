@@ -1,0 +1,244 @@
+/// TickTick tasks for Switchblade: the state machine, its events and its screens.
+///
+/// The Switchblade builder finds `init`, `on` and `draw` by name in every source file, so no other
+/// file may declare a `pub fn` with one of those names, or with the name `run` or `search`.
+namespace bladetick
+
+/// One screen on the navigation stack.
+@derive(Eq, Copy)
+pub enum Screen {
+    Tasks
+    /// One task, read-only.
+    Task
+    Add
+    Account
+    SignIn
+}
+
+/// The work that waits for an HTTP reply.
+@derive(Eq)
+pub enum Work {
+    /// Accept or reject the token under `NEW_TOKEN_KEY`. `offset_min` is saved with it.
+    CheckToken { offset_min: i64 }
+    /// Count the lists again for the Account screen.
+    CountLists
+    /// Fill the list and tag suggestions.
+    LoadLists
+    LoadTags
+    /// Create the task that `line` describes.
+    AddTask { title: str, keep_open: bool, list_id: str }
+    /// Replace the tasks of a list. `window` is the first day of the second way to get the Inbox.
+    SyncTasks { list_id: str, asked_at: u64, window: Option<i64> }
+    /// Complete or reopen a task.
+    WriteTask { write_id: u64 }
+}
+
+pub struct Pending {
+    pub id: plugin.ReqId
+    pub work: Work
+}
+
+pub struct State {
+    /// The text in the search box. It stays in the box while a screen without one is open.
+    pub query: str = ""
+    /// The row that Switchblade shows as selected on Add Task. `draw` sets it on each list. The task list
+    /// has its own one in `tasks`.
+    pub selected: str = PREVIEW_ROW
+    /// The open screens. The last one is drawn, and the first one is the root of the command.
+    pub screens: Vec<Screen> = []
+    pub pending: Vec<Pending> = []
+    pub account: Account = Account {}
+    pub form: SignInForm = SignInForm {}
+    pub add: AddScreen = AddScreen {}
+    pub lists: bladetick.store.ListCache = bladetick.store.ListCache {}
+    /// Why the last request for the lists failed, or "".
+    pub lists_error: str = ""
+    pub tasks: TaskState = TaskState {}
+    /// The window is closed, and the plugin still runs.
+    pub hidden: bool = false
+}
+
+pub fn init(ctx: plugin.InitContext) -> State needs {
+    plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, plugin.Budget, std.sys.Clock,
+} {
+    let s = State {}
+    if ctx.trigger is .Command { name, arg } && name == "add" {
+        s.screens = [.Add]
+        s.add.argument = std.text.trim(arg)
+    } else {
+        s.screens = [.Tasks]
+    }
+    load_account(mut s)
+    if s.account.is_ready() {
+        open_root(mut s)
+        if top_screen(s) is .Add { refresh_add(mut s); settle(mut s) } else { work(mut s) }
+    } else {
+        open_sign_in(mut s)
+    }
+    s
+}
+
+/// Load what the root screen shows. The account must be ready.
+pub fn open_root(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, std.sys.Clock } {
+    if s.screens[0] is .Add { open_add(mut s); open_marked(mut s) } else { open_tasks(mut s) }
+}
+
+/// Leave the sign-in form with a working account. Add Task goes on with the task. The task list shows
+/// the account first.
+pub fn leave_sign_in(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, std.sys.Clock } {
+    if s.screens[0] is .Add { s.screens = [.Add] } else { show_above_root(mut s, .Account) }
+    open_root(mut s)
+}
+
+pub fn on(mut s: State, ev: plugin.Event) needs {
+    plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, plugin.Shell, plugin.Clipboard, plugin.Budget,
+    std.sys.Clock, std.sys.Random,
+} {
+    handle(mut s, ev)
+    let on_add = top_screen(s) is .Add
+    // Reading the text of Add Task can take most of an event, and so can the work on the tasks.
+    if on_add && !(ev is .Continue) { refresh_add(mut s) }
+    match ev {
+        .Continue => if on_add && s.add.is_waiting { refresh_add(mut s); settle(mut s) } else { work(mut s) },
+        .HttpDone { .. } | .Resume => if on_add { settle(mut s) } else { work(mut s) },
+        _ => settle(mut s),
+    }
+}
+
+priv fn handle(mut s: State, ev: plugin.Event) needs {
+    plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, plugin.Shell, plugin.Clipboard, plugin.Budget,
+    std.sys.Clock, std.sys.Random,
+} {
+    match ev {
+        .Query { text, .. } => {
+            if text != s.query { change_line(mut s); s.tasks.left_text = "" }
+            s.query = text.clone()
+            // Switchblade moves to the first row after typing and sends no Select event.
+            if top_screen(s) is .Tasks { clear_failures(mut s.tasks); select_first(mut s.tasks) } else { s.selected = PREVIEW_ROW }
+        },
+        .Select { id } => if top_screen(s) is .Tasks { select_row(mut s.tasks, id) } else { s.selected = id.clone() },
+        .Action { id, item_id } => { if shows_tasks(s) { clear_failures(mut s.tasks) }; match id {
+            "open" => open_task(mut s, item_id),
+            "complete" => {
+                let task_id = action_task(s, item_id)
+                if top_screen(s) is .Task { go_back(mut s) }
+                complete_task(mut s, task_id)
+            },
+            "undo" => undo_last(mut s),
+            "open-web" => open_web(s, action_task(s, item_id)),
+            "copy-title" => copy_title(s, action_task(s, item_id)),
+            "new-task" => push_add(mut s),
+            "details" => s.tasks.show_detail = !s.tasks.show_detail,
+            "refresh" => s.tasks.stale = true,
+            "sync" => sync_now(mut s),
+            "next-page" => turn_page(mut s.tasks, true),
+            "previous-page" => turn_page(mut s.tasks, false),
+            "retry" => retry_list(mut s, item_id[ERROR_ROW.len()..item_id.len()].clone()),
+            "add" => submit_add(mut s, item_id, false),
+            "add-keep-open" => submit_add(mut s, item_id, true),
+            "dismiss-add" => dismiss_add(mut s, item_id),
+            "keep-dates" => s.add.keep_dates = !s.add.keep_dates,
+            "account" => open_account(mut s),
+            "edit-account" => open_sign_in(mut s),
+            "sign-out" => sign_out(mut s),
+            _ => (),
+        } },
+        .Submit { fields } => if top_screen(s) is .SignIn { submit_sign_in(mut s, fields) },
+        .Back => go_back(mut s),
+        .Refresh { .. } => match top_screen(s) {
+            .Account => count_lists(mut s),
+            .Add => load_lists(mut s),
+            .Tasks | .Task => s.tasks.stale = true,
+            .SignIn => (),
+        },
+        .Suspend => s.hidden = true,
+        // The window can show again a long time after it closed.
+        .Resume => {
+            s.hidden = false
+            if top_screen(s) is .Add { update_lists(mut s) } else { show_tasks_again(mut s) }
+        },
+        .HttpDone { id, result } => {
+            let work = take_pending(mut s, id) ?? return
+            match work {
+                .CheckToken { offset_min } => finish_token_check(mut s, offset_min, result),
+                .CountLists => finish_count(mut s, result),
+                .LoadLists => finish_lists(mut s, result),
+                .LoadTags => finish_tags(mut s, result),
+                .AddTask { title, keep_open, list_id } => finish_add(mut s, title, keep_open, list_id, result),
+                .SyncTasks { list_id, asked_at, window } => finish_sync(mut s, list_id, asked_at, window, result),
+                .WriteTask { write_id } => finish_write(mut s, write_id, result),
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn draw(s: State) -> plugin.View {
+    match top_screen(s) {
+        .Tasks => tasks_view(s),
+        .Task => task_view(s),
+        .Add => add_view(s),
+        .Account => account_view(s),
+        .SignIn => sign_in_view(s),
+    }
+}
+
+pub fn top_screen(s: State) -> Screen {
+    if s.screens.is_empty() { .Tasks } else { s.screens[s.screens.len() - 1] }
+}
+
+/// Show `screen` above the current one, unless it is already on top.
+pub fn push_screen(mut s: State, screen: Screen) {
+    if top_screen(s) != screen { s.screens.push(screen) }
+}
+
+/// Close every screen above the root, then show `screen` when it is not the root.
+pub fn show_above_root(mut s: State, screen: Screen) {
+    let root = s.screens[0]
+    s.screens = [root]
+    push_screen(mut s, screen)
+}
+
+priv fn go_back(mut s: State) needs { plugin.Http, plugin.Secrets, std.sys.Clock } {
+    if top_screen(s) is .SignIn { cancel_token_check(mut s) }
+    if s.screens.len() > 1 { let _ = try s.screens.pop() }
+    if shows_tasks(s) { show_tasks_again(mut s) }
+}
+
+/// The list or one of its tasks is on top, so the user sees `tasks.error`.
+priv fn shows_tasks(s: State) -> bool { top_screen(s) is .Tasks | .Task }
+
+/// The list is on top again, after another screen or a closed window. The search text, the day and the
+/// age of the tasks can be different now.
+pub fn show_tasks_again(mut s: State) needs { plugin.Http, std.sys.Clock } {
+    s.tasks.stale = true
+    if s.account.is_ready() { start_due_sync(mut s) }
+}
+
+pub fn add_pending(mut s: State, id: plugin.ReqId, work: Work) {
+    s.pending.push(Pending { id, work: work.clone() })
+}
+
+/// Cancel every request, so that no reply for the current account can arrive later. Call it before the
+/// account changes or goes away. Work that a later screen tracks outside `pending` must also end here.
+/// The result names the changes that were on their way, or is "". The caller must show it.
+pub fn drop_all_pending(mut s: State) -> str needs { plugin.Http } {
+    let waiting = waiting_changes(s)
+    warn_cancelled_add(mut s)
+    for p in s.pending { plugin.Http.cancel(p.id) }
+    s.pending = []
+    // `open_root` reads the tasks again when the account stays.
+    s.tasks = TaskState {}
+    if waiting.is_empty() { "" } else { "The change of $waiting may not be in TickTick." }
+}
+
+/// Remove and return the work that waits for `id`.
+priv fn take_pending(mut s: State, id: plugin.ReqId) -> Option<Work> {
+    let kept: Vec<Pending> = []
+    let found: Option<Work> = .None
+    for p in s.pending {
+        if p.id == id { found = .Some(p.work.clone()) } else { kept.push(p.clone()) }
+    }
+    s.pending = move kept
+    found
+}

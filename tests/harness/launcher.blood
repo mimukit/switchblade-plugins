@@ -1,0 +1,378 @@
+/// A model of the Switchblade launcher around one plugin instance, with the real fuel limits.
+///
+/// It copies the behavior of `src/plugins/app_plugin.blood`, `app_plugin_input.blood` and
+/// `src/input/input_keys.blood` that a plugin can observe.
+namespace harness
+
+/// What is on disk for a plugin between two launches.
+pub struct Disk {
+    pub store: plugin.host.PluginKv
+    pub secrets: plugin.host.PluginKv
+}
+
+/// An HTTP request that waits for a reply. A `secret_header` is already one of the headers.
+pub struct Request {
+    pub id: plugin.ReqId
+    pub method: str
+    pub url: str
+    pub headers: Vec<plugin.Header>
+    pub body: str
+}
+
+pub struct LaunchOptions {
+    pub command: str = "tasks"
+    pub arg: str = ""
+    pub disk: Disk = Disk.empty()
+    pub now_ms: i64 = 1_700_000_000_000
+}
+
+pub struct Launcher {
+    priv inst: Option<plugin.host.PluginInstance>
+    pub view: plugin.View = .None
+    /// The text in the search box.
+    pub query: str = ""
+    /// The position of the selected row.
+    pub selected: u64 = 0
+    /// Requests without a reply, oldest first.
+    pub requests: Vec<Request> = []
+    pub cancelled: u64 = 0
+    pub toasts: Vec<str> = []
+    pub opened: Vec<str> = []
+    pub copied: Vec<str> = []
+    pub hidden: bool = false
+    /// The question on screen before a destructive action, or "".
+    pub confirm: str = ""
+    priv confirm_action: str = ""
+    priv confirm_item: str = ""
+    /// Why the plugin stopped, or "". Every later call does nothing.
+    pub trap: str = ""
+    pub now_ms: i64 = 0
+    /// The most fuel that one event and one view have used.
+    pub event_fuel: u64 = 0
+    pub view_fuel: u64 = 0
+    /// The fuel of the last event.
+    pub last_event_fuel: u64 = 0
+    /// The plugin has asked for a `Continue` event. `next_frame` delivers it.
+    pub yielded: bool = false
+}
+
+pub fn Disk.empty() -> Disk {
+    Disk { store: plugin.host.PluginKv.new(), secrets: plugin.host.PluginKv.new() }
+}
+
+pub fn Disk.of(store: Vec<(str, str)>, secrets: Vec<(str, str)>) -> Disk {
+    Disk { store: kv_of(store), secrets: kv_of(secrets) }
+}
+
+priv fn kv_of(entries: Vec<(str, str)>) -> plugin.host.PluginKv {
+    let ops: Vec<plugin.StoreOp> = []
+    for e in entries { ops.push(plugin.StoreOp { key: e.0.clone(), value: .Some(std.bytes.of_str(e.1)) }) }
+    let kv = plugin.host.PluginKv.new()
+    let _ = kv.commit(ops, .None)
+    kv
+}
+
+/// Every key and value as text, one per line.
+pub fn kv_dump(kv: plugin.host.PluginKv) -> str {
+    let out: str = ""
+    for e in kv.scan("", "", 100_000) { out.push("${e.key}=${std.text.from_utf8_lossy(e.value)}\n") }
+    out
+}
+
+pub fn Disk.store_value(disk: Disk, key: str) -> Option<str> {
+    match disk.store.get(key) { .Some(raw) => .Some(std.text.from_utf8_lossy(raw)), .None => .None }
+}
+
+pub fn Disk.secret(disk: Disk, key: str) -> Option<str> {
+    match disk.secrets.get(key) { .Some(raw) => .Some(std.text.from_utf8_lossy(raw)), .None => .None }
+}
+
+/// Start a command of the built plugin and draw its first view.
+pub fn launch(wasm: [u8], manifest: str, options: LaunchOptions = LaunchOptions {}) -> Launcher needs { plugin.host.Entropy } {
+    let l = Launcher { inst: .None, now_ms: options.now_ms }
+    let ctx = plugin.InitContext {
+        trigger: .Command { name: options.command.clone(), arg: options.arg.clone() },
+        plugin: plugin.Info { slug: quoted(manifest_value(manifest, "slug"))[0].clone(), version: quoted(manifest_value(manifest, "version"))[0].clone() },
+        now_ms: l.now_ms,
+        mono_ms: 1,
+    }
+    let turn = l.turn()
+    let spawned = plugin.host.PluginInstance.spawn(wasm, manifest_grants(manifest), plugin.host.Config {}, options.disk.store, options.disk.secrets, ctx, turn)
+    match spawned {
+        .Ok((inst, outcome)) => {
+            l.event_fuel = plugin.host.Config {}.event_fuel - inst.fuel_left()
+            l.last_event_fuel = l.event_fuel
+            l.inst = .Some(move inst)
+            l.apply(outcome)
+            l.redraw()
+        },
+        .Err(trap) => l.trap = trap.reason.clone(),
+    }
+    l
+}
+
+priv fn Launcher.turn(l: Launcher) -> plugin.host.TurnInput {
+    plugin.host.TurnInput { now_ms: l.now_ms, mono_ms: 1 }
+}
+
+/// Deliver one event, record its effects, and redraw.
+pub fn Launcher.send(mut l: Launcher, event: plugin.Event) needs { plugin.host.Entropy } {
+    if !l.trap.is_empty() { return }
+    let turn = l.turn()
+    let .Some(inst) = std.mem.replace(mut l.inst, Option<plugin.host.PluginInstance>.None) else { return }
+    let result = inst.send_event(event, turn)
+    l.last_event_fuel = plugin.host.Config {}.event_fuel - inst.fuel_left()
+    l.event_fuel = std.num.max(l.event_fuel, l.last_event_fuel)
+    l.inst = .Some(move inst)
+    match result {
+        .Ok(outcome) => {
+            l.apply(outcome)
+            if outcome.dirty { l.redraw() }
+        },
+        .Err(trap) => l.stop(trap),
+    }
+}
+
+/// Draw one frame, which delivers a waiting `Continue`. False when nothing waits. A hidden window
+/// draws no frames.
+pub fn Launcher.next_frame(mut l: Launcher) -> bool needs { plugin.host.Entropy } {
+    if !l.yielded || l.hidden || !l.trap.is_empty() { return false }
+    l.yielded = false
+    l.send(.Continue)
+    true
+}
+
+/// Draw frames until the plugin has no work left. Return their number.
+pub fn Launcher.run_frames(mut l: Launcher) -> u64 needs { plugin.host.Entropy } {
+    let count: u64 = 0
+    while count < 10_000 && l.next_frame() { count += 1 }
+    count
+}
+
+/// Show the window again after Escape or `Shell.close` has hidden it.
+pub fn Launcher.show(mut l: Launcher) needs { plugin.host.Entropy } {
+    if !l.hidden { return }
+    l.hidden = false
+    l.send(.Resume)
+}
+
+priv fn Launcher.stop(mut l: Launcher, trap: plugin.TrapInfo) {
+    l.trap = trap.reason.clone()
+    l.view = .None
+}
+
+priv fn Launcher.redraw(mut l: Launcher) {
+    let old_id = l.selected_id()
+    let .Some(inst) = std.mem.replace(mut l.inst, Option<plugin.host.PluginInstance>.None) else { return }
+    let result = inst.render_view(plugin.SLOT_MAIN, l.now_ms)
+    l.view_fuel = std.num.max(l.view_fuel, plugin.host.Config {}.view_fuel - inst.fuel_left())
+    l.inst = .Some(move inst)
+    match result {
+        .Ok(view) => {
+            // The launcher keeps its own selection when the new view equals the old one.
+            if view == l.view { return }
+            l.view = view
+            l.selected = selection_after_redraw(l.view, l.selected, old_id)
+        },
+        .Err(trap) => l.stop(trap),
+    }
+}
+
+priv fn Launcher.apply(mut l: Launcher, outcome: plugin.host.TurnOutcome) {
+    for effect in outcome.effects {
+        match effect {
+            .HttpSend(h) => l.requests.push(Request {
+                id: h.req_id,
+                method: h.method.clone(),
+                url: h.url.clone(),
+                headers: h.headers.clone(),
+                body: std.text.from_utf8_lossy(h.body),
+            }),
+            .HttpCancel(id) => {
+                l.take_request(id)
+                l.cancelled += 1
+            },
+            .Toast { message } => l.toasts.push(message.clone()),
+            .OpenUrl { url } => l.opened.push(url.clone()),
+            .ClipWrite { clip, .. } => l.copied.push(clip.text.clone()),
+            .ClosePanel => l.hidden = true,
+            .YieldRequested => l.yielded = true,
+            _ => (),
+        }
+    }
+}
+
+// --- The user ---
+
+/// Replace the text in the search box. The launcher sends Query, redraws, and then selects row 0
+/// without a Select event. It does nothing in a view without a search box.
+pub fn Launcher.type_text(mut l: Launcher, text: str) needs { plugin.host.Entropy } {
+    let .List(list) = l.view else { return }
+    let changed = l.query != text
+    let host_filter = list.filter is .Host
+    l.query = text.clone()
+    l.confirm = ""
+    if changed && !host_filter { l.send(.Query { text: text.clone(), composing: false }) }
+    l.selected = 0
+}
+
+/// Press one key, such as "enter", "down", "escape", "tab" or "cmd+shift+u".
+pub fn Launcher.press(mut l: Launcher, chord: str) needs { plugin.host.Entropy } {
+    let key = normal_chord(chord)
+    if !l.confirm.is_empty() {
+        if key == "enter" { l.send(.Action { id: l.confirm_action.clone(), item_id: l.confirm_item.clone() }) }
+        if key == "enter" || key == "escape" { l.confirm = "" }
+        return
+    }
+    let rows = view_rows(l.view)
+    match key {
+        "escape" => {
+            if l.view is .List(_) && !l.query.is_empty() { l.type_text("") }
+            else if view_can_go_back(l.view) { l.send(.Back) }
+            else { l.hidden = true; l.send(.Suspend) }
+        },
+        "up" | "down" => {
+            let next = if key == "down" { l.selected + 1 } else if l.selected > 0 { l.selected - 1 } else { 0 }
+            if next < rows.len() && next != l.selected {
+                l.selected = next
+                l.send(.Select { id: rows[next].id.clone() })
+            }
+        },
+        "tab" => if l.selected < rows.len() && !rows[l.selected].completion.is_empty() {
+            l.type_text(rows[l.selected].completion)
+        },
+        _ => {
+            if key == "cmd+backspace" && l.view is .List(_) && !l.query.is_empty() { l.type_text(""); return }
+            // The row wins over the view. Enter runs the first action that is not destructive.
+            if l.selected < rows.len() {
+                let row = rows[l.selected]
+                if action_for(row.actions, key) is .Some(a) { l.trigger(a, row.id); return }
+            }
+            if action_for(view_actions(l.view), key) is .Some(a) { l.trigger(a, "") }
+            else if key == "cmd+r" { l.send(.Refresh { reason: .User }) }
+        },
+    }
+}
+
+priv fn action_for(actions: Vec<plugin.Action>, key: str) -> Option<plugin.Action> {
+    for a in actions {
+        if if key == "enter" { !a.destructive } else { !a.shortcut.is_empty() && normal_chord(a.shortcut) == key } {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// Run an action from the actions menu: one of the selected row first, then one of the view.
+pub fn Launcher.menu(mut l: Launcher, action_id: str) needs { plugin.host.Entropy } {
+    let rows = view_rows(l.view)
+    if l.selected < rows.len() {
+        for a in rows[l.selected].actions { if a.id == action_id { l.trigger(a, rows[l.selected].id); return } }
+    }
+    for a in view_actions(l.view) { if a.id == action_id { l.trigger(a, ""); return } }
+}
+
+priv fn Launcher.trigger(mut l: Launcher, action: plugin.Action, item_id: str) needs { plugin.host.Entropy } {
+    if action.destructive || !action.confirm.is_empty() {
+        l.confirm = if action.confirm.is_empty() { "Run '${action.title}'?" } else { action.confirm.clone() }
+        l.confirm_action = action.id.clone()
+        l.confirm_item = item_id.clone()
+    } else {
+        l.send(.Action { id: action.id.clone(), item_id: item_id.clone() })
+    }
+}
+
+/// Submit the form on screen with these text and secret values.
+pub fn Launcher.submit(mut l: Launcher, values: Vec<(str, str)>) needs { plugin.host.Entropy } {
+    if !(l.view is .Form(_)) { return }
+    let fields: Vec<plugin.FieldEntry> = []
+    for v in values { fields.push(plugin.FieldEntry { id: v.0.clone(), value: .Text(v.1.clone()) }) }
+    l.send(.Submit { fields })
+}
+
+/// Close the instance, as the start of any plugin command does. Its requests get no reply.
+pub fn Launcher.close(mut l: Launcher) -> Disk {
+    let disk = l.disk()
+    if std.mem.replace(mut l.inst, Option<plugin.host.PluginInstance>.None) is .Some(inst) { inst.close() }
+    l.requests = []
+    l.view = .None
+    disk
+}
+
+// --- TickTick ---
+
+/// Answer the request `id` with a status and a body.
+pub fn Launcher.reply(mut l: Launcher, id: plugin.ReqId, status: u16, body: str) needs { plugin.host.Entropy } {
+    l.take_request(id)
+    l.send(.HttpDone { id, result: .Ok(plugin.HttpResponse { status, body: std.bytes.of_str(body) }) })
+}
+
+/// Answer the request `id` with a network failure.
+pub fn Launcher.fail_request(mut l: Launcher, id: plugin.ReqId, kind: plugin.ErrorKind, detail: str) needs { plugin.host.Entropy } {
+    l.take_request(id)
+    l.send(.HttpDone { id, result: .Err(plugin.Error { kind, detail: detail.clone() }) })
+}
+
+priv fn Launcher.take_request(mut l: Launcher, id: plugin.ReqId) {
+    let kept: Vec<Request> = []
+    for r in l.requests {
+        if r.id != id { kept.push(r.clone()) }
+    }
+    l.requests = move kept
+}
+
+/// The value of a request header, or "".
+pub fn Request.header(r: Request, name: str) -> str {
+    for h in r.headers { if h.name == name { return h.value.clone() } }
+    ""
+}
+
+// --- What the test can see ---
+
+/// The ID of the row that the launcher shows as selected, or "".
+pub fn Launcher.selected_id(l: Launcher) -> str {
+    let rows = view_rows(l.view)
+    if l.selected < rows.len() { rows[l.selected].id.clone() } else { "" }
+}
+
+pub fn Launcher.row_ids(l: Launcher) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in view_rows(l.view) { out.push(row.id.clone()) }
+    out
+}
+
+pub fn Launcher.row(l: Launcher, id: str) -> Option<plugin.ListItem> {
+    for row in view_rows(l.view) { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+/// The text of a metadata row of a detail view, or "".
+pub fn Launcher.fact(l: Launcher, title: str) -> str {
+    if l.view is .Detail(detail) {
+        for row in detail.metadata {
+            if row is .Label { title: name, text, .. } { if name == title { return text.clone() } }
+        }
+    }
+    ""
+}
+
+pub fn Launcher.error(l: Launcher) -> str {
+    view_error(l.view)
+}
+
+/// What Switchblade has saved so far. It saves after each event.
+pub fn Launcher.disk(l: Launcher) -> Disk {
+    match l.inst {
+        .Some(inst) => Disk { store: inst.kv_snapshot(), secrets: inst.secrets_snapshot() },
+        .None => Disk.empty(),
+    }
+}
+
+/// The log lines of the plugin, one per line.
+pub fn Launcher.log(l: Launcher) -> str {
+    let out: str = ""
+    if l.inst is .Some(inst) {
+        for entry in inst.logs() { out.push("${entry.message}\n") }
+    }
+    out
+}

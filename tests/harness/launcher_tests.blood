@@ -1,0 +1,26 @@
+namespace harness
+
+priv fn list_of(ids: Vec<str>, selected: Option<str>) -> plugin.View {
+    let items: Vec<plugin.ListItem> = []
+    for id in ids { items.push(plugin.item(id, id)) }
+    plugin.list(items: items, selected: selected.clone())
+}
+
+test "after a redraw the explicit selected ID wins, then the old ID, then the old position" {
+    assert selection_after_redraw(list_of(["a", "b", "c"], .Some("c")), 0, "a") == 2
+    assert selection_after_redraw(list_of(["b", "c", "a"], .None), 0, "a") == 2
+    assert selection_after_redraw(list_of(["b", "c"], .Some("gone")), 1, "a") == 1
+    assert selection_after_redraw(list_of(["b"], .None), 2, "a") == 0
+    assert selection_after_redraw(list_of([], .None), 2, "a") == 0
+}
+
+test "a chord matches in any modifier order" {
+    assert normal_chord("shift+cmd+U") == normal_chord("cmd+shift+u")
+    assert normal_chord("primary+return") == "cmd+enter"
+    assert normal_chord("cmd+u") != normal_chord("cmd+shift+u")
+}
+
+test "manifest_grants reads each capability" {
+    let grants = manifest_grants("http = [\"a.example\", \"b.example\"]\nclipboard = \"write\"\nstore = true\nopen = [\"https://\"]\n")
+    assert grants == plugin.Grants { http: ["a.example", "b.example"], clipboard: .Write, store: true, open_schemes: ["https://"] }
+}

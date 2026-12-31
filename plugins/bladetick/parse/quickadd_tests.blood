@@ -1,0 +1,370 @@
+/// The cases of tinytick's `test/quickadd.test.ts`, then the cases for behavior that differs from it.
+namespace bladetick.parse
+
+/// Minutes east of UTC. The parser itself never sees it.
+priv const OFFSET: i64 = 360
+
+/// Wednesday 7 October 2026, 16:00 local time.
+priv fn test_now() -> i64 { at("2026-10-07", 16, 0) }
+
+priv fn day(ymd: str) -> i64 { bladetick.dates.dt_parse_iso_date(ymd) ?? 0 }
+
+priv fn at(ymd: str, hour: i64, minute: i64) -> i64 {
+    day(ymd) * bladetick.dates.DAY_MIN + hour * 60 + minute
+}
+
+priv fn parse(line: str) -> Draft { parse_quick_add(line, test_now(), false) }
+
+/// "2026-10-08" for an all-day time, "2026-10-08 15:00" for another one, "-" for none.
+priv fn when(value: Option<i64>, all_day: bool) -> str {
+    let minute = value ?? return "-"
+    let text = bladetick.dates.format_ticktick(minute, 0)
+    if all_day { text[0..10].clone() } else { "${text[0..10]} ${text[11..16]}" }
+}
+
+priv fn due(line: str) -> str {
+    let d = parse(line)
+    when(d.due, d.all_day)
+}
+
+test "dates: the day leaves the title" {
+    let cases: Vec<(str, str)> = [
+        ("pay rent today", "2026-10-07"),
+        ("pay rent tmr", "2026-10-08"),
+        ("pay rent fri", "2026-10-09"),
+        ("pay rent next week", "2026-10-14"),
+        ("pay rent oct 12", "2026-10-12"),
+        ("pay rent in 3 days", "2026-10-10"),
+    ]
+    for c in cases {
+        let d = parse(c.0)
+        assert when(d.due, true) == c.1
+        assert d.all_day
+        assert d.title == "pay rent"
+    }
+}
+
+test "dates: the lead-in word leaves the title" {
+    for line in ["pay rent on fri", "pay rent by fri", "pay rent due fri"] {
+        assert parse(line).title == "pay rent"
+        assert due(line) == "2026-10-09"
+    }
+}
+
+test "times: am/pm, 24 hours, a bare hour after a day, the nearest future hour" {
+    let d = parse("call bank tomorrow 3pm")
+    assert when(d.due, false) == "2026-10-08 15:00"
+    assert !d.all_day
+    assert d.title == "call bank"
+    let standup = parse("standup at 15:30")
+    assert when(standup.due, false).ends_with("15:30")
+    assert standup.title == "standup"
+    assert due("dentist tomorrow 9") == "2026-10-08 09:00"
+    assert due("call mom at 9") == "2026-10-07 21:00"
+}
+
+test "ranges" {
+    let work = parse("deep work 2pm-4pm")
+    assert when(work.start, false).ends_with("14:00")
+    assert when(work.due, false).ends_with("16:00")
+    assert work.title == "deep work"
+    let review = parse("review mon 10-11am")
+    assert when(review.start, false) == "2026-10-12 10:00"
+    assert when(review.due, false) == "2026-10-12 11:00"
+    assert review.title == "review"
+}
+
+test "repeats: the rule and the first day" {
+    let cases: Vec<(str, str, str)> = [
+        ("water plants every day", "RRULE:FREQ=DAILY;INTERVAL=1", "2026-10-07"),
+        ("water plants daily", "RRULE:FREQ=DAILY;INTERVAL=1", "2026-10-07"),
+        ("gym every mon", "RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO", "2026-10-12"),
+        ("gym every mon and thu", "RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TH", "2026-10-08"),
+        ("standup weekdays", "RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR", "2026-10-07"),
+        ("sprint every 2 weeks", "RRULE:FREQ=WEEKLY;INTERVAL=2", "2026-10-07"),
+        ("pay rent monthly on 1", "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=1", "2026-11-01"),
+        ("renew domain yearly", "RRULE:FREQ=YEARLY;INTERVAL=1", "2026-10-07"),
+    ]
+    for c in cases {
+        let d = parse(c.0)
+        assert d.repeat == c.1
+        assert when(d.due, d.all_day) == c.2
+        for word in ["every", "daily", "weekdays", "monthly", "yearly"] { assert !d.title.contains(word) }
+    }
+    let timed = parse("standup every day 9am")
+    assert timed.repeat == "RRULE:FREQ=DAILY;INTERVAL=1"
+    assert when(timed.due, timed.all_day) == "2026-10-07 09:00"
+}
+
+test "reminders" {
+    let cases: Vec<(str, str)> = [
+        ("call bank tomorrow 3pm remind 30m", "TRIGGER:-PT30M"),
+        ("call bank tomorrow 3pm remind 1d before", "TRIGGER:-P1D"),
+        ("call bank tomorrow 3pm remind 2h", "TRIGGER:-PT2H"),
+    ]
+    for c in cases {
+        let d = parse(c.0)
+        assert d.reminder == c.1
+        assert d.title == "call bank"
+    }
+    assert parse("call bank tomorrow 3pm").reminder == "TRIGGER:PT0S"
+    assert parse("call bank 2pm-4pm").reminder == "TRIGGER:PT0S"
+    assert parse("call bank tomorrow").reminder == ""
+    assert parse("call bank").reminder == ""
+    assert parse_quick_add("call bank tomorrow 3pm", test_now(), true).reminder == ""
+}
+
+test "priority" {
+    let cases: Vec<(str, i64)> = [
+        ("!high", 5), ("!med", 3), ("!low", 1), ("!none", 0),
+        ("!3", 5), ("!2", 3), ("!1", 1), ("!0", 0),
+    ]
+    for c in cases {
+        let d = parse("fix bug ${c.0}")
+        assert d.priority == .Some(c.1)
+        assert d.title == "fix bug"
+    }
+    assert parse("wow!high five").priority is .None
+}
+
+test "list, tags and checklist" {
+    let milk = parse("buy milk ~Personal")
+    assert milk.list_query == "Personal"
+    assert milk.title == "buy milk"
+    let post = parse("write post ~\"Side projects\" !low")
+    assert post.list_query == "Side projects"
+    assert post.priority == .Some(1)
+    assert post.title == "write post"
+    let taxes = parse("file taxes #admin #money")
+    assert taxes.tags == ["admin", "money"]
+    assert taxes.title == "file taxes"
+    let groceries = parse("groceries tomorrow :: buy milk; eggs; bread")
+    assert groceries.items == ["buy milk", "eggs", "bread"]
+    assert groceries.title == "groceries"
+    assert when(groceries.due, true) == "2026-10-08"
+}
+
+test "quotes and escapes" {
+    let quoted = parse("\"plan the march\" fri")
+    assert quoted.title == "plan the march"
+    assert when(quoted.due, quoted.all_day) == "2026-10-09"
+    let kept = parse_quick_add("plan the march", test_now(), true)
+    assert kept.title == "plan the march"
+    assert kept.due is .None
+    let fan = parse("\\#1 fan")
+    assert fan.title == "#1 fan"
+    assert fan.tags.is_empty()
+}
+
+test "a month name alone stays in the title" {
+    let d = parse("plan the march")
+    assert d.title == "plan the march"
+    assert d.due is .None
+}
+
+test "the acceptance line of tinytick" {
+    let d = parse("call bank tomorrow 3pm !high #admin ~Personal")
+    assert d.title == "call bank"
+    assert when(d.due, d.all_day) == "2026-10-08 15:00"
+    assert d.priority == .Some(5)
+    assert d.tags == ["admin"]
+    assert d.list_query == "Personal"
+}
+
+priv fn test_lists() -> Vec<bladetick.store.TickList> {
+    [
+        bladetick.store.TickList { id: "p1", name: "Personal" },
+        bladetick.store.TickList { id: "p2", name: "Side projects" },
+        bladetick.store.TickList { id: "p3", name: "Work" },
+        bladetick.store.TickList { id: "p4", name: "Zzz old", closed: true },
+    ]
+}
+
+priv fn names_of(lists: Vec<bladetick.store.TickList>) -> Vec<ListName> {
+    let out: Vec<ListName> = []
+    for list in lists { out.push(ListName.of(list)) }
+    out
+}
+
+priv fn resolved(query: str) -> str {
+    match resolve_list(query, test_lists(), names_of(test_lists())) { .Some(list) => list.id.clone(), .None => "-" }
+}
+
+test "resolve_list finds the closest open list" {
+    let cases: Vec<(str, str)> = [
+        ("Personal", "p1"), ("pers", "p1"), ("side-projects", "p2"), ("proj", "p2"), ("wrk", "p3"),
+        ("inbox", "inbox"), ("zzz", "-"), ("", "-"),
+    ]
+    for c in cases { assert resolved(c.0) == c.1 }
+}
+
+test "resolve_list takes the exact name before a similar one" {
+    let lists: Vec<bladetick.store.TickList> = [
+        bladetick.store.TickList { id: "a", name: "Side projects" },
+        bladetick.store.TickList { id: "b", name: "Side-projects" },
+        bladetick.store.TickList { id: "c", name: "--" },
+    ]
+    for c in [("side-projects", "b"), ("SIDE PROJECTS", "a"), ("side_projects", "a"), ("--", "c")] {
+        assert resolve_list(c.0, lists, names_of(lists)) is .Some(list) && list.id == c.1
+    }
+}
+
+test "a list token reads back as the name of the list" {
+    let names: Vec<str> = ["Work", "Side projects", "C:\\docs", "ends in \\", "\\", "a::b", "say \"hi\"", "\"q\"", "a:", "a#b", "~x", "চা", "চা কেনা", "a\tb", "\\\"", "a\\#b"]
+    for name in names {
+        let d = parse("buy milk ${list_token(name)} fri")
+        assert d.list_query == name
+        assert d.title == "buy milk"
+        assert d.items.is_empty()
+    }
+}
+
+test "draft_to_task: a timed task" {
+    let task = draft_to_task(parse("call bank tomorrow 3pm !high #admin"), "p1", day("2026-10-07"), OFFSET, [])
+    assert std.json.encode<NewTask>(task) == "{\"title\":\"call bank\",\"projectId\":\"p1\",\"isAllDay\":false,\"dueDate\":\"2026-10-08T15:00:00.000+0600\",\"startDate\":\"2026-10-08T15:00:00.000+0600\",\"timeZone\":\"Etc/GMT-6\",\"reminders\":[\"TRIGGER:PT0S\"],\"priority\":5,\"tags\":[\"admin\"]}"
+}
+
+test "draft_to_task: no date words means today, all day" {
+    let task = draft_to_task(parse("tidy desk"), "", day("2026-10-07"), -210, [])
+    assert std.json.encode<NewTask>(task) == "{\"title\":\"tidy desk\",\"isAllDay\":true,\"dueDate\":\"2026-10-07T00:00:00.000-0330\",\"startDate\":\"2026-10-07T00:00:00.000-0330\"}"
+}
+
+test "draft_to_task: a checklist, a range, a repeat and the Inbox" {
+    let ids: Vec<str> = ["0123456789abcdef01234567", "0123456789abcdef01234568"]
+    let task = draft_to_task(parse("groceries :: milk; eggs"), "", day("2026-10-07"), OFFSET, ids)
+    assert task.kind == "CHECKLIST"
+    assert std.json.encode<Vec<NewItem>>(task.items) == "[{\"id\":\"0123456789abcdef01234567\",\"title\":\"milk\",\"status\":0,\"sortOrder\":0},{\"id\":\"0123456789abcdef01234568\",\"title\":\"eggs\",\"status\":0,\"sortOrder\":1}]"
+    let range = draft_to_task(parse("sync every mon 2pm-4pm !none ~inbox"), "inbox", day("2026-10-07"), OFFSET, [])
+    assert range.start_date == "2026-10-12T14:00:00.000+0600"
+    assert range.due_date == "2026-10-12T16:00:00.000+0600"
+    assert range.repeat_flag == "RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO"
+    assert range.priority == .Some(0)
+    assert range.project_id == ""
+}
+
+/// Each expected value is what tinytick returns for the same line, except in the last group.
+test "more lines: title, start and due" {
+    let cases: Vec<(str, str, str, str)> = [
+        ("x 9am", "x", "-", "2026-10-08 09:00"),
+        ("x at 9:30", "x", "-", "2026-10-07 21:30"),
+        ("x at 3", "x", "-", "2026-10-08 03:00"),
+        ("x at 12", "x", "-", "2026-10-08 12:00"),
+        ("x tonight", "x", "-", "2026-10-07"),
+        ("x tonight 8", "x", "-", "2026-10-07 20:00"),
+        ("x midnight", "x", "-", "2026-10-08 00:00"),
+        ("x tomorrow at noon", "x", "-", "2026-10-08 12:00"),
+        ("x wed 3pm", "x", "-", "2026-10-14 15:00"),
+        ("x wed 5pm", "x", "-", "2026-10-07 17:00"),
+        ("x wed at 3", "x", "-", "2026-10-14 03:00"),
+        ("x wed morning at 9", "x", "-", "2026-10-14 09:00"),
+        ("x 3pm on fri", "x", "-", "2026-10-09 15:00"),
+        ("x at 9 tomorrow", "x", "-", "2026-10-08 09:00"),
+        ("x tomorrow, 3pm", "x", "-", "2026-10-08 15:00"),
+        ("x tomorrow call b 3pm", "x call b 3pm", "-", "2026-10-08"),
+        ("x next fri", "x", "-", "2026-10-16"),
+        ("x next mon", "x", "-", "2026-10-12"),
+        ("x next month", "x", "-", "2026-11-07"),
+        ("x in 2 hours", "x", "-", "2026-10-07 18:00"),
+        ("x in a week", "x", "-", "2026-10-14"),
+        ("x in 3 days at 5pm", "x", "-", "2026-10-10 17:00"),
+        ("x oct 5", "x", "-", "2027-10-05"),
+        ("x 12th of oct 9am", "x", "-", "2026-10-12 09:00"),
+        ("x mon, oct 12, 2026 at 9", "x", "-", "2026-10-12 09:00"),
+        ("x 2026-10-12 15:00", "x", "-", "2026-10-12 15:00"),
+        ("x on 10/12", "x", "-", "2026-10-12"),
+        ("x 10/12/2026", "x", "-", "2026-10-12"),
+        ("x oct 12-14", "x", "2026-10-12", "2026-10-14"),
+        ("x oct 12-14 3pm", "x", "2026-10-12 15:00", "2026-10-14 15:00"),
+        ("x oct 12-14 2pm-4pm", "x", "2026-10-12 14:00", "2026-10-14 16:00"),
+        ("x 3pm oct 12-14", "x", "2026-10-12 15:00", "2026-10-14 15:00"),
+        ("x oct 12 3pm to oct 14 5pm", "x", "2026-10-12 15:00", "2026-10-14 17:00"),
+        ("x oct 12 3pm to oct 14", "x", "2026-10-12 15:00", "2026-10-14 15:00"),
+        ("x fri 3pm to sat 5pm", "x", "2026-10-09 15:00", "2026-10-10 17:00"),
+        ("x mon - wed", "x", "2026-10-12", "2026-10-14"),
+        ("x tomorrow morning", "x", "-", "2026-10-08"),
+        ("x tomorrow morning at 9", "x", "-", "2026-10-08 09:00"),
+        ("x tomorrow evening at 8", "x", "-", "2026-10-08 20:00"),
+        ("x tomorrow evening 8", "x 8", "-", "2026-10-08"),
+        ("x this evening at 8", "x", "-", "2026-10-07 20:00"),
+        ("x this evening", "x", "-", "2026-10-07"),
+        ("x due on fri", "x", "-", "2026-10-09"),
+        ("x on 1/1", "x", "-", "2027-01-01"),
+        ("x oct 12 to oct 14", "x", "2026-10-12", "2026-10-14"),
+        ("x 2-4pm", "x", "2026-10-08 14:00", "2026-10-08 16:00"),
+        ("x 2 to 4pm", "x", "2026-10-08 14:00", "2026-10-08 16:00"),
+        ("x 10pm-2am", "x", "2026-10-07 22:00", "2026-10-08 02:00"),
+        ("x from 2 to 4", "x", "2026-10-08 02:00", "2026-10-08 04:00"),
+        ("x tomorrow 14:00-15:30", "x", "2026-10-08 14:00", "2026-10-08 15:30"),
+        ("x 2pm–4pm tomorrow", "x", "2026-10-08 14:00", "2026-10-08 16:00"),
+        ("x by fri 5 p.m.", "x", "-", "2026-10-09 17:00"),
+        ("x due tomorrow at 5pm", "x", "-", "2026-10-08 17:00"),
+        ("x monthly on 1 9am", "x", "-", "2026-11-01 09:00"),
+        ("x every 2 weeks on mon", "x", "-", "2026-10-12"),
+        ("x every mon and call", "x and call", "-", "2026-10-12"),
+        ("x every mon, thu", "x", "-", "2026-10-08"),
+        ("x fri 3 days", "x 3 days", "-", "2026-10-09"),
+        ("ship v2 fri 5:30pm", "ship v2", "-", "2026-10-09 17:30"),
+        ("buy 2 eggs", "buy 2 eggs", "-", "-"),
+        ("x 2-4", "x 2-4", "-", "-"),
+        ("x by 5", "x by 5", "-", "-"),
+        ("x feb 30", "x feb 30", "-", "-"),
+        ("x 25:00", "x 25:00", "-", "-"),
+        ("version 1.2.3", "version 1.2.3", "-", "-"),
+        ("x every other day", "x every other day", "-", "-"),
+        ("x remind me to call", "x remind me to call", "-", "-"),
+
+        // Different from tinytick.
+        ("x wed", "x", "-", "2026-10-07"),
+        ("x on wed", "x", "-", "2026-10-07"),
+        ("x this wed", "x", "-", "2026-10-07"),
+        ("x wed to fri", "x", "2026-10-07", "2026-10-09"),
+        ("x mon to wed", "x", "2026-10-12", "2026-10-14"),
+        ("x mon to wed 3pm", "x", "2026-10-12 15:00", "2026-10-14 15:00"),
+        ("x wed to fri 3pm", "x", "2026-10-14 15:00", "2026-10-16 15:00"),
+        ("x at 8 tomorrow evening", "x", "-", "2026-10-08 20:00"),
+        ("x today 9", "x", "-", "2026-10-07 21:00"),
+        ("x every mon 10-11am", "x", "2026-10-12 10:00", "2026-10-12 11:00"),
+        ("x 11-1pm", "x", "2026-10-08 11:00", "2026-10-08 13:00"),
+        ("open 24/7", "open 24/7", "-", "-"),
+        ("x oct 32", "x oct 32", "-", "-"),
+        ("notes from last fri", "notes from last fri", "-", "-"),
+        ("book hotel for 3 days", "book hotel for 3 days", "-", "-"),
+        ("x tomorrow!", "x", "-", "2026-10-08"),
+    ]
+    for c in cases {
+        let d = parse(c.0)
+        assert "${c.0}: ${d.title}" == "${c.0}: ${c.1}"
+        assert "${c.0}: ${when(d.start, d.all_day)}" == "${c.0}: ${c.2}"
+        assert "${c.0}: ${when(d.due, d.all_day)}" == "${c.0}: ${c.3}"
+    }
+}
+
+test "edges of tokens, quotes and escapes" {
+    assert parse("a ~x ~y").title == "a ~y"
+    assert parse("a #x#y").title == "a #y"
+    assert parse("a ##x # b").title == "a ##x # b"
+    assert parse("a #x #x #y").tags == ["x", "y"]
+    assert parse("a !high !low").title == "a !low"
+    assert parse("a \\~x \\!high \\\\ b").title == "a ~x !high \\ b"
+    assert parse("a \"unclosed fri").title == "a \"unclosed"
+    assert parse("a \"x y\"z").title == "a x yz"
+    assert parse("a \"say \\\"hi\\\" fri\" mon").title == "a say \"hi\" fri"
+    assert parse("a::b;c").items == ["b", "c"]
+    assert parse("a :: ; ;").items.is_empty()
+    assert parse("  a   b  ").title == "a b"
+    assert parse("চা #বাজার ~বাসা").tags == ["বাজার"]
+    assert parse("").title == ""
+    assert parse("tomorrow").title == ""
+}
+
+test "trailing_token reads only the last word" {
+    assert trailing_token("a ~Wo") is .List { at, query } && at == 2 && query == "wo"
+    assert trailing_token("#") is .Tag { at, query } && at == 0 && query == ""
+    assert trailing_token("a ~\"Wo") is .None
+    assert trailing_token("a ~Wo ") is .None
+    assert trailing_token("a#b") is .None
+    assert trailing_token("চা") is .None
+    assert trailing_token("") is .None
+    assert list_token("Work") == "~Work"
+    assert list_token("Side projects") == "~\"Side projects\""
+}

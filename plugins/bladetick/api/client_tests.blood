@@ -1,0 +1,40 @@
+namespace bladetick.api
+
+priv fn reply(status: u16, body: str) -> Result<plugin.HttpResponse, plugin.Error> {
+    .Ok(plugin.HttpResponse { status, body: std.bytes.of_str(body) })
+}
+
+test "read_list_count counts the lists of a 2xx reply" {
+    assert read_list_count(reply(200, "[]")) == .Ok(0)
+    assert read_list_count(reply(200, "[{\"id\":\"p1\",\"name\":\"Home\"},{\"id\":\"p2\",\"name\":\"Work\"}]")) == .Ok(2)
+}
+
+test "read_list_count names each failure" {
+    assert read_list_count(reply(401, "")) == .Err(.Rejected)
+    assert read_list_count(reply(403, "")) == .Err(.Rejected)
+    assert read_list_count(reply(429, "")) == .Err(.Limited)
+    assert read_list_count(reply(500, "")) == .Err(.Status { code: 500 })
+    assert read_list_count(reply(200, "<html>")) == .Err(.BadReply)
+    assert read_list_count(reply(200, "{\"error\":\"x\"}")) == .Err(.BadReply)
+    let timeout: Result<plugin.HttpResponse, plugin.Error> = .Err(plugin.Error { kind: .Timeout, detail: "timed out" })
+    assert read_list_count(timeout) == .Err(.Offline { detail: "timed out" })
+}
+
+test "decode_json limits the values and the bytes of a body" {
+    let blank: Vec<u8> = Vec.filled<u8>(MAX_DECODE_FUEL / BYTE_FUEL + 1, ' ')
+    assert decode_json(blank) == .Err(.TooLarge)
+    let nested: Vec<u8> = Vec.filled<u8>(4_000, '[')
+    assert decode_json(nested) == .Err(.TooLarge)
+    assert decode_json(std.bytes.of_str("[[[]]]")) is .Ok(_)
+}
+
+test "read_lists and read_tags keep the named items" {
+    let lists = read_lists(reply(200, "[{\"id\":\"p1\",\"name\":\"Home\",\"closed\":null},{\"id\":\"p2\",\"name\":\"Old\",\"closed\":true},{\"id\":\"p3\"},7]"))
+    assert lists == .Ok([
+        bladetick.store.TickList { id: "p1", name: "Home" },
+        bladetick.store.TickList { id: "p2", name: "Old", closed: true },
+    ])
+    assert read_lists(reply(200, "{}")) == .Err(.BadReply)
+    assert read_tags(reply(200, "[{\"name\":\"home\",\"label\":\"Home\"},\"work\",{}]")) == .Ok(["home", "work"])
+    assert read_tags(reply(500, "")) == .Err(.Status { code: 500 })
+}

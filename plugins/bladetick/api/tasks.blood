@@ -1,0 +1,288 @@
+/// Reads the tasks in a TickTick reply. A reply of a large list needs more fuel than one event has, so
+/// a `TaskReader` keeps its place and goes on in the next event.
+namespace bladetick.api
+
+/// The largest reply that is read, in bytes. See "Reply size" in the plan for the measurement.
+pub const MAX_TASK_REPLY: u64 = 2_500_000
+/// The part of a reply that is given to the parser for one task. The parser stops at the end of the
+/// task. A longer task is tried again in the next event with a part that is four times as large.
+priv const WINDOW: u64 = 8_000
+/// Fuel that must be left before the next task is read: the worst task of `WINDOW` bytes.
+priv const ROW_FUEL: u64 = 2_100_000
+/// The most fuel that a task uses for each byte, and for itself. They tell how far to read before the
+/// next look at the fuel, because that look costs as much as a short task.
+priv const TASK_BYTE_FUEL: u64 = 90
+priv const TASK_FUEL: u64 = 14_000
+/// Texts and lists are cut before the plugin works on them. A record keeps less, see `limited`.
+priv const MAX_TEXT: u64 = 24_000
+priv const MAX_TAGS: u64 = 50
+priv const MAX_ITEMS: u64 = 200
+priv const MAX_ID: u64 = 200
+/// The most open tasks of one list. A change of the user walks through all of them.
+priv const MAX_TASKS: u64 = 3_000
+/// The most fuel that a part larger than `WINDOW` may use by estimate.
+priv const BIG_ROW_FUEL: u64 = 3_900_000
+
+pub struct TaskReader {
+    priv body: Vec<u8>
+    priv at: u64 = 0
+    priv in_list: bool = false
+    priv window: u64 = WINDOW
+    pub tasks: Vec<bladetick.store.Task> = []
+    /// The size of each part that the tasks fill in the store.
+    pub part_sizes: Vec<u64> = []
+}
+
+@derive(Eq)
+pub enum ReadStep {
+    Done
+    /// The event has no fuel for another task. Go on in the next event.
+    More
+    Failed(ApiError)
+}
+
+priv fn encoded(text: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+pub fn list_path(list_id: str) -> str { "/open/v1/project/${encoded(list_id)}" }
+pub fn task_path(task_id: str) -> str { "/open/v1/task/${encoded(task_id)}" }
+pub fn complete_path(project_id: str, task_id: str) -> str { "${list_path(project_id)}/task/${encoded(task_id)}/complete" }
+
+/// The page of a task in the TickTick web app.
+pub fn web_url(project_id: str, task_id: str) -> str {
+    "https://ticktick.com/webapp/#p/${encoded(project_id)}/tasks/${encoded(task_id)}"
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Reopen {
+    status: i64
+    id: str
+    project_id: str
+}
+
+/// The update that opens a completed task again.
+pub fn reopen_body(task_id: str, project_id: str) -> str {
+    std.json.encode<Reopen>(Reopen { status: 0, id: task_id.clone(), project_id: project_id.clone() })
+}
+
+/// Start to read the reply to `GET /open/v1/project/{id}/data`, or the plain list that
+/// `POST /open/v1/task/undone` sends.
+pub fn open_task_reply(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<TaskReader, ApiError> {
+    if result is .Ok(response) && response.body.len() > MAX_TASK_REPLY { return .Err(.TooLarge) }
+    match read_reply(result) {
+        .Ok(body) => .Ok(TaskReader { body }),
+        .Err(error) => .Err(error),
+    }
+}
+
+/// Read tasks until the reply ends or the fuel of this event is low. `fresh` is true when the event has
+/// done nothing else, so that one task may use most of its fuel.
+pub fn TaskReader.read(mut reader: TaskReader, fresh: bool) -> ReadStep needs { plugin.Budget } {
+    if !reader.in_list {
+        match find_task_list(reader.body) {
+            .Ok(.Some(at)) => { reader.at = at; reader.in_list = true },
+            .Ok(.None) => return .Done,
+            .Err(error) => return .Failed(error.clone()),
+        }
+    }
+    let count: u64 = 0
+    let spare: u64 = 0
+    while true {
+        reader.at = skip_blank(reader.body, reader.at)
+        if reader.at >= reader.body.len() { return .Failed(.BadReply) }
+        let next = reader.body[reader.at]
+        if next == ']' { return .Done }
+        if next == ',' { reader.at += 1; continue }
+        if spare < TASK_FUEL {
+            let left = plugin.Budget.remaining()
+            if left < ROW_FUEL + TASK_FUEL { return .More }
+            spare = left - ROW_FUEL
+        }
+        if reader.window > WINDOW && (!fresh || count > 0) { return .More }
+        let end = std.num.min(reader.at + reader.window, reader.body.len())
+        if reader.window > WINDOW {
+            end = reader.at + affordable(reader.body[reader.at..end])
+            // The last try already had this much.
+            if end - reader.at <= reader.window / 4 { return .Failed(.TooLarge) }
+        }
+        let row = read_task_row(reader.body[reader.at..end])
+        if row is .None && end < reader.body.len() {
+            // The task goes on after this part, or it is not valid.
+            if end < reader.at + reader.window { return .Failed(.TooLarge) }
+            reader.window *= 4
+            return .More
+        }
+        // Long tasks often follow each other.
+        if row is .Some((_, size)) && size < WINDOW { reader.window = WINDOW }
+        let .Some((task, size)) = row else { return .Failed(.BadReply) }
+        reader.at += size
+        count += 1
+        spare -= std.num.min(spare, TASK_FUEL + size * TASK_BYTE_FUEL)
+        if task is .Some(open) {
+            if reader.tasks.len() == MAX_TASKS { return .Failed(.TooLarge) }
+            open.part = bladetick.store.part_for(mut reader.part_sizes, open)
+            reader.tasks.push(open)
+        }
+    }
+    .Done
+}
+
+/// How many of these bytes one event can read, or 0. Counting has its own cost, so it runs twice at most.
+priv fn affordable(row: [u8]) -> u64 {
+    let size = std.num.min(row.len(), BIG_ROW_FUEL / 22)
+    let cost = decode_fuel_of_row(row[0..size])
+    if cost <= BIG_ROW_FUEL { return size }
+    let part = size * (BIG_ROW_FUEL - 400_000) / cost
+    if decode_fuel_of_row(row[0..part]) <= BIG_ROW_FUEL { part } else { 0 }
+}
+
+/// An upper estimate of the fuel to read one task of these bytes. Each factor is a little above the worst
+/// measured text. A text with an escape is read byte by byte, and a text that ends too early is read twice.
+priv fn decode_fuel_of_row(row: [u8]) -> u64 {
+    let escapes = std.bytes.count_byte(row, '\\')
+    let symbols = std.bytes.count_byte(row, ',') + std.bytes.count_byte(row, '[') + std.bytes.count_byte(row, '{')
+    400_000 + row.len() * (if escapes == 0 { 22 } else { 34 }) + escapes * 180 + symbols * 480 + std.bytes.count_byte(row, '"') * 60
+}
+
+priv fn skip_blank(body: Vec<u8>, from: u64) -> u64 {
+    let at = from
+    while at < body.len() && (body[at] == ' ' || body[at] == '\n' || body[at] == '\r' || body[at] == '\t') { at += 1 }
+    at
+}
+
+/// The place after the `[` of the task list, which must start in the first `WINDOW` bytes. None means that the reply names no tasks.
+priv fn find_task_list(body: Vec<u8>) -> Result<Option<u64>, ApiError> {
+    let start = skip_blank(body, 0)
+    if start < body.len() && body[start] == '[' { return .Ok(.Some(start + 1)) }
+    let end = std.num.min(WINDOW, body.len())
+    match try find_tasks_field(body[0..end]) {
+        .Ok(.Some(after_key)) => {
+            let at = skip_blank(body, after_key)
+            if at < body.len() && body[at] == ':' { at = skip_blank(body, at + 1) }
+            if at < body.len() && body[at] == '[' { .Ok(.Some(at + 1)) }
+            else if at < body.len() && body[at] == 'n' { .Ok(.None) }
+            else { .Err(.BadReply) }
+        },
+        .Ok(.None) => .Ok(.None),
+        .Err(_) => .Err(if end < body.len() { .TooLarge } else { .BadReply }),
+    }
+}
+
+/// The place after the key `tasks` of a JSON object.
+priv fn find_tasks_field(body: [u8]) -> Option<u64> fails { std.json.Bad } {
+    let p = std.json.Pull.new(body)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "tasks") { return .Some(p.offset()) }
+        p.skip_value()?
+    }
+    .None
+}
+
+/// Read the task at the start of `row`: the task, or None for one that is not open, and its length.
+priv fn read_task_row(row: [u8]) -> Option<(Option<bladetick.store.Task>, u64)> {
+    let p = std.json.Pull.new(row)
+    let fields = (try pull_task(mut p)).ok() ?? return .None
+    .Some((if fields is .Some(open) { bladetick.store.read_task(bladetick.store.encode_task(open.limited())) } else { .None }, p.offset()))
+}
+
+/// The task that a create or an update returns.
+pub fn read_task_reply(body: Vec<u8>) -> Option<bladetick.store.Task> {
+    if body.len() > WINDOW { return .None }
+    let (task, _) = read_task_row(body.view_of()) ?? return .None
+    task
+}
+
+priv fn text_or_empty(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Str { bladetick.store.clean(bladetick.store.cut(p.read_str()?, MAX_TEXT)) } else { p.skip_value()?; "" }
+}
+
+priv fn number_or_zero(mut p: std.json.Pull) -> f64 fails { std.json.Bad } {
+    if p.peek_kind()? is .Number { p.read_f64()? } else { p.skip_value()?; 0.0 }
+}
+
+priv fn time_or_none(mut p: std.json.Pull) -> Option<i64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Str { bladetick.dates.parse_ticktick(p.read_str()?) } else { p.skip_value()?; .None }
+}
+
+priv fn texts_or_empty(mut p: std.json.Pull, prefix: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return out }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        if out.len() == MAX_TAGS { p.skip_value()?; continue }
+        let text = text_or_empty(mut p)?
+        if !text.is_empty() { out.push("$prefix$text") }
+    }
+    out
+}
+
+/// One JSON task. None is a task that is done, is Won't Do, or has no ID.
+priv fn pull_task(mut p: std.json.Pull) -> Option<bladetick.store.TaskFields> fails { std.json.Bad } {
+    let task = bladetick.store.TaskFields {}
+    let open = true
+    // A task without the flag has a time, as in tinytick.
+    let all_day = false
+    let desc: str = ""
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "id") { task.id = text_or_empty(mut p)? }
+        else if std.json.key_eq(key, "projectId") { task.project_id = text_or_empty(mut p)? }
+        else if std.json.key_eq(key, "title") { task.title = text_or_empty(mut p)? }
+        else if std.json.key_eq(key, "content") { task.notes = text_or_empty(mut p)? }
+        else if std.json.key_eq(key, "desc") { desc = text_or_empty(mut p)? }
+        else if std.json.key_eq(key, "isAllDay") {
+            if p.peek_kind()? is .Bool { all_day = p.read_bool()? } else { p.skip_value()? }
+        }
+        else if std.json.key_eq(key, "startDate") { task.start = time_or_none(mut p)? }
+        else if std.json.key_eq(key, "dueDate") { task.due = time_or_none(mut p)? }
+        else if std.json.key_eq(key, "priority") {
+            let value = number_or_zero(mut p)?
+            task.priority = if value == 5.0 { 5 } else if value == 3.0 { 3 } else if value == 1.0 { 1 } else { 0 }
+        }
+        else if std.json.key_eq(key, "status") { open = number_or_zero(mut p)? == 0.0 }
+        else if std.json.key_eq(key, "repeatFlag") { task.repeat = text_or_empty(mut p)? }
+        else if std.json.key_eq(key, "reminders") { task.reminders = texts_or_empty(mut p, "")? }
+        else if std.json.key_eq(key, "tags") { task.tags = texts_or_empty(mut p, "#")? }
+        else if std.json.key_eq(key, "items") { task.items = pull_items(mut p)? }
+        else if std.json.key_eq(key, "createdTime") { task.created = time_or_none(mut p)? }
+        else if std.json.key_eq(key, "modifiedTime") { task.modified = time_or_none(mut p)? }
+        else { p.skip_value()? }
+    }
+    if !open || task.id.is_empty() || task.id.len() > MAX_ID || task.project_id.len() > MAX_ID { return .None }
+    task.all_day = all_day
+    task.notes = std.text.trim(if task.notes.is_empty() { desc } else { task.notes.clone() })
+    .Some(task)
+}
+
+struct SortedItem {
+    item: bladetick.store.CheckItem
+    order: f64
+}
+
+/// The checklist in the order that TickTick shows.
+priv fn pull_items(mut p: std.json.Pull) -> Vec<bladetick.store.CheckItem> fails { std.json.Bad } {
+    let out: Vec<SortedItem> = []
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return [] }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(kind) {
+        if !(kind is .Object) || out.len() == MAX_ITEMS { p.skip_value()?; continue }
+        let item = SortedItem { item: bladetick.store.CheckItem { title: "" }, order: 0.0 }
+        p.enter_object()?
+        while p.next_field_key()? is .Some(key) {
+            if std.json.key_eq(key, "title") { item.item.title = text_or_empty(mut p)? }
+            else if std.json.key_eq(key, "status") { item.item.done = number_or_zero(mut p)? != 0.0 }
+            else if std.json.key_eq(key, "sortOrder") { item.order = number_or_zero(mut p)? }
+            else { p.skip_value()? }
+        }
+        out.push(item)
+    }
+    out.sort_by(|a, b| if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal })
+    let items: Vec<bladetick.store.CheckItem> = []
+    for entry in out { items.push(entry.item.clone()) }
+    items
+}

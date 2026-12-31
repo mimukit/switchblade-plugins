@@ -1,0 +1,56 @@
+/// The read-only screen of one task.
+namespace bladetick
+
+pub fn open_task(mut s: State, task_id: str) {
+    let card = find_card(s.tasks, task_id, s.account.offset_min ?? 0) ?? return
+    s.tasks.open = .Some(card)
+    s.tasks.open_gone = false
+    push_screen(mut s, .Task)
+}
+
+/// The task that an action is about: the one on the task screen, or the row that carried the action.
+pub fn action_task(s: State, item_id: str) -> str {
+    if top_screen(s) is .Task { match s.tasks.open { .Some(card) => card.task.id.clone(), .None => "" } } else { item_id.clone() }
+}
+
+priv fn task_view(s: State) -> plugin.View {
+    let .Some(card) = s.tasks.open else { return plugin.detail("", can_go_back: true) }
+    // Enter runs the first action, so the first one changes nothing.
+    let actions: Vec<plugin.Action> = []
+    push_task_actions(mut actions)
+    if !s.tasks.open_gone { actions.push(complete_action()) }
+    push_undo(s, mut actions)
+    let fields = card.task.fields()
+    let text = task_markdown(fields, SCREEN_BYTES)
+    plugin.detail(
+        if s.tasks.open_gone { "*This task is no longer open in TickTick.*\n\n$text" } else { text },
+        title: title_of(card.task),
+        loading: is_busy(s),
+        error: s.tasks.error.clone(),
+        metadata: task_facts(card, fields, s),
+        can_go_back: true,
+        actions: actions,
+    )
+}
+
+pub fn copy_title(s: State, task_id: str) needs { plugin.Clipboard, plugin.Notify } {
+    let card = shown_card(s, task_id) ?? return
+    match try plugin.Clipboard.copy(title_of(card.task)) {
+        .Ok(_) => plugin.Notify.toast("Copied the title"),
+        .Err(error) => plugin.Notify.toast(error.message("Could not copy the title")),
+    }
+}
+
+pub fn open_web(s: State, task_id: str) needs { plugin.Shell, plugin.Notify } {
+    let card = shown_card(s, task_id) ?? return
+    if (try plugin.Shell.open(bladetick.api.web_url(card.task.project_id(), card.task.id))) is .Err(error) {
+        plugin.Notify.toast(error.message("Could not open TickTick"))
+    }
+}
+
+/// The card on screen of a task.
+priv fn shown_card(s: State, task_id: str) -> Option<TaskCard> {
+    if s.tasks.open is .Some(card) && card.task.id == task_id { return .Some(card.clone()) }
+    for card in s.tasks.cards { if card.task.id == task_id { return .Some(card.clone()) } }
+    .None
+}

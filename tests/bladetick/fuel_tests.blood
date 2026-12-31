@@ -1,0 +1,180 @@
+/// Large accounts and awkward texts, with the real fuel limits: each loop over lists, tasks or bytes
+/// must stop in time and go on in the next event.
+namespace bladetick_harness
+
+/// Type each text and run its frames. In each frame the row that the launcher shows as selected is the
+/// one that the plugin has selected, and it matches the filter when `titles` has its title.
+fn filter_all(mut l: harness.Launcher, texts: Vec<str>) -> bool needs { plugin.host.Entropy } {
+    for text in texts {
+        l.type_text(text)
+        let first = l.selected_id()
+        while l.next_frame() {
+            if l.view is .List(list) && (list.selected ?? "") != l.selected_id() { return false }
+            // Once a row is there, the selection stays on it.
+            if !first.is_empty() && l.selected_id() != first { return false }
+            first = l.selected_id()
+        }
+        if !l.trap.is_empty() || is_loading(l) { return false }
+    }
+    true
+}
+
+test "a filter with many near matches stays inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let english: Vec<str> = []
+        let bengali: Vec<str> = []
+        for i in 0..500 {
+            english.push(task_json("t${1000 + i}", "p1", "Task $i", 7, ",\"content\":\"${std.text.repeat("Tell the team before the end of the time there. ", 21)}\""))
+            bengali.push(task_json("t${1000 + i}", "p1", "নাই", 7))
+        }
+        english.push(task_json("hit", "p1", "Zed", 7, ",\"content\":\"${std.text.repeat("the tame ", 100)} the THEME\""))
+        let short: Vec<str> = []
+        for i in 0..200 { short.push(task_json("t${1000 + i}", "p1", "কাজ", 7, ",\"content\":\"${std.text.repeat("আমার সোনার বাংলা ", 5)}\"")) }
+        let long: Vec<str> = []
+        for i in 0..5 { long.push(task_json("t$i", "p1", "Long $i", 7, ",\"content\":\"${std.text.repeat("aaaaaaaab নাআ নাউ the tome ", 520)}\"")) }
+
+        let l = open_tasks(cached([("p1", english)]))
+        assert filter_all(mut l, ["t", "the", "theme"])
+        assert l.row_ids() == ["hit"]
+        assert filter_all(mut l, ["the team before tie tee toe", "zzz"])
+        assert within_task_limits(l)
+
+        let b = open_tasks(cached([("p1", bengali)]))
+        assert filter_all(mut b, ["না", "নাই", "নাই নাই নাই", "নাউ"])
+        assert b.row_ids().is_empty()
+        b.type_text("নাই")
+        b.run_frames()
+        assert b.row_ids().len() == 51 && within_task_limits(b)
+
+        let s = open_tasks(cached([("p1", short)]))
+        assert filter_all(mut s, ["বাংলা", "বাংলাদেশ", "আমি সোনা আমার কাজ করি না"])
+        assert s.row_ids().is_empty() && within_task_limits(s)
+
+        let g = open_tasks(cached([("p1", long)]))
+        assert filter_all(mut g, ["theme", "নাই", std.text.repeat("a", 64), "aaaaaaaac aaaaaaaad aaaaaaaae aaaaaaaaf aaaaaaaag aaaaaaaah", "ÉéÉéÉé tome"])
+        assert g.row_ids().is_empty() && within_task_limits(g)
+        assert filter_all(mut g, ["AAAAB নাউ tome"])
+        assert g.row_ids().len() == 5
+    }
+}
+
+test "a long filter word and a long filter text stay inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(cached([("p1", [task_json("a", "p1", "Alpha ${std.text.repeat("é", 1_000)}", 7)])]))
+        assert filter_all(mut l, [std.text.repeat("é", 100_000), std.text.repeat("x y ", 50_000), std.text.repeat(" ", 100_000), "alpha"])
+        assert l.row_ids() == ["a"] && within_task_limits(l)
+    }
+}
+
+test "many list names and six words stay inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(new_disk())
+        let lists: Vec<str> = []
+        for i in 0..120 { lists.push("{\"id\":\"p${100 + i}\",\"name\":\"আমার সোনার বাংলা তালিকা $i\"}") }
+        assert answer(mut l, "/project", 200, "[${std.text.join(lists, ",")}]")
+        assert answer(mut l, "/tag", 200, "[]")
+        while !l.requests.is_empty() {
+            let r = l.requests[0].clone()
+            let id = r.url[(r.url.len() - 9)..(r.url.len() - 5)].clone()
+            l.reply(r.id, 200, data_json(id, [task_json("t$id", id, "কাজ", 7)]))
+            l.run_frames()
+        }
+        assert filter_all(mut l, ["আমি সোনা বাংলাদেশ তালিকায় করি নাই", "আমার সোনার বাংলা তালিকা কাজ 77", "ÉÉÉ éé Öö ÄÄ Üü ñÑ"])
+        assert l.row_ids().is_empty()
+        assert filter_all(mut l, ["আমার সোনার বাংলা তালিকা কাজ 77"])
+        assert l.row_ids() == ["tp177"] && within_task_limits(l)
+    }
+}
+
+/// `count` lists with this stored head, or without one.
+fn many_lists(count: u64, head: str, marked: bool) -> harness.Disk {
+    let lists: Vec<str> = []
+    let store: Vec<(str, str)> = [("account/offset", "+06:00")]
+    for i in 0..count {
+        let id = "6226ff9877acee87727f0${100 + i}"
+        lists.push("{\"id\":\"$id\",\"name\":\"Synthetic list $i\"}")
+        if !head.is_empty() { store.push(("cache/list/$id", head.clone())) }
+        if marked { store.push(("cache/mark/$id", "1")) }
+    }
+    store.push(("cache/lists", "{\"synced_ms\":$ADD_NOW_MS,\"lists\":[${std.text.join(lists, ",")}],\"tags\":[]}"))
+    harness.Disk.of(store, [("token", "tp_synthetic_token_123")])
+}
+
+test "175 lists without tasks, without a cache or with a mark launch inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let empty = "1\u{1f}$ADD_NOW_MS\u{1f}0"
+        let old = "1\u{1f}5\u{1f}0"
+        for case in [(empty.clone(), false), ("", false), (old, false), (empty, true), ("1\u{1f}5\u{1f}1", true), ("", true)] {
+            let disk = many_lists(175, case.0, case.1)
+            let l = open_tasks(disk)
+            assert within_task_limits(l)
+            // The Inbox has no cache.
+            assert !l.requests.is_empty()
+            let add = open_add(disk, "")
+            add.run_frames()
+            assert within_task_limits(add)
+        }
+    }
+}
+
+test "a first sync of 175 lists that was closed early launches again" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(new_disk())
+        let lists: Vec<str> = []
+        for i in 0..175 { lists.push("{\"id\":\"6226ff9877acee87727f0${100 + i}\",\"name\":\"Synthetic list $i\"}") }
+        assert answer(mut l, "/project", 200, "[${std.text.join(lists, ",")}]")
+        let next = open_tasks(l.close())
+        assert next.requests.len() == 4 && !(next.view is .None)
+        next.press("cmd+n")
+        next.press("escape")
+        assert within_task_limits(next)
+    }
+}
+
+test "many changes during one sync of a large list stay inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let rows: Vec<str> = []
+        for i in 0..2_800 { rows.push("{\"id\":\"t$i\",\"title\":\"T\"}") }
+        for i in 0..100 { rows.push(task_json("due${100 + i}", "p1", "Due ${100 + i}", 7)) }
+        let l = open_tasks(cached([("p1", rows.clone())]))
+        l.press("cmd+shift+r")
+        assert answer(mut l, "/project", 200, lists_json(["p1"]))
+        for _ in 0..90 {
+            l.press("cmd+enter")
+            for r in l.requests.clone() { if r.url.ends_with("/complete") { l.reply(r.id, 200, "") } }
+        }
+        assert l.row_ids().len() == 10
+        assert answer(mut l, "/p1/data", 200, data_json("p1", rows))
+        assert l.row_ids().len() == 10
+        assert within_task_limits(l)
+    }
+}
+
+test "tag and list suggestions with long names in another script stay inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let tags: Vec<str> = []
+        for i in 0..400 { tags.push("\"সোনার বাংলা আমার তালিকা $i\"") }
+        let disk = add_disk(0)
+        let ops: Vec<plugin.StoreOp> = [plugin.StoreOp { key: "cache/lists", value: .Some(std.bytes.of_str("{\"synced_ms\":$ADD_NOW_MS,\"lists\":[],\"tags\":[${std.text.join(tags, ",")}]}")) }]
+        assert disk.store.commit(ops, .None) is .Ok(_)
+        let l = open_add(disk, "")
+        l.type_text("a #তালিকায়")
+        l.run_frames()
+        assert l.row_ids() == ["preview"]
+        l.type_text("a #তালিকা")
+        l.run_frames()
+        assert l.row_ids().len() > 3 && within_task_limits(l)
+        // Letters with an upper case cost the most.
+        tags = []
+        for i in 0..600 { tags.push("\"${std.text.repeat("É", 24)} $i\"") }
+        let more: Vec<plugin.StoreOp> = [plugin.StoreOp { key: "cache/lists", value: .Some(std.bytes.of_str("{\"synced_ms\":$ADD_NOW_MS,\"lists\":[],\"tags\":[${std.text.join(tags, ",")}]}")) }]
+        assert disk.store.commit(more, .None) is .Ok(_)
+        let k = open_add(disk, "")
+        k.type_text("a #éz")
+        k.run_frames()
+        assert k.row_ids() == ["preview"]
+        k.type_text("a #ééé")
+        k.run_frames()
+        assert k.row_ids().len() > 3 && within_task_limits(k)
+    }
+}

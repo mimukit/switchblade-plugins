@@ -1,0 +1,309 @@
+/// The Account screen, the sign-in form, and the token and offset behind them.
+namespace bladetick
+
+/// The key in `plugin.Secrets` of a token that TickTick has not accepted yet. The host can only sign a
+/// request with a stored secret, so a new token waits here during its check. It never counts as
+/// signed in, and `load_account` deletes one that an interrupted check left behind.
+priv const NEW_TOKEN_KEY: str = "token_unchecked"
+priv const OFFSET_KEY: str = "account/offset"
+priv const LIST_COUNT_KEY: str = "cache/list_count"
+priv const TOKEN_FIELD: str = "token"
+priv const OFFSET_FIELD: str = "offset"
+priv const LISTS_PATH: str = "/open/v1/project"
+
+/// What this Mac knows about the TickTick account.
+pub struct Account {
+    pub has_token: bool = false
+    /// Minutes east of UTC.
+    pub offset_min: Option<i64> = .None
+    pub list_count: Option<u64> = .None
+    pub error: str = ""
+}
+
+pub struct SignInForm {
+    pub offset_text: str = ""
+    pub offset_error: str = ""
+    pub error: str = ""
+}
+
+/// True when the plugin can work with tasks: it has an accepted token and an offset for the dates.
+pub fn Account.is_ready(account: Account) -> bool {
+    account.has_token && account.offset_min.is_some()
+}
+
+pub fn load_account(mut s: State) needs { plugin.Store, plugin.Secrets } {
+    drop_new_token()
+    s.account = Account {
+        has_token: (try plugin.Secrets.get(bladetick.api.TOKEN_KEY)) is .Ok(.Some(_)),
+        offset_min: match try plugin.Store.get_text(OFFSET_KEY) {
+            .Ok(.Some(text)) => bladetick.dates.parse_offset(text),
+            _ => .None,
+        },
+        list_count: match try plugin.Store.get_text(LIST_COUNT_KEY) {
+            .Ok(.Some(text)) => (try std.num.parse_u64(text)).ok(),
+            _ => .None,
+        },
+    }
+}
+
+/// Delete the unchecked token. A failure here is safe to ignore: the token never counts as signed in,
+/// and the next launch tries again.
+priv fn drop_new_token() needs { plugin.Secrets } {
+    let _ = try plugin.Secrets.delete(NEW_TOKEN_KEY)
+}
+
+pub fn open_account(mut s: State) {
+    s.account.error = ""
+    push_screen(mut s, .Account)
+}
+
+pub fn open_sign_in(mut s: State) {
+    s.form = SignInForm {
+        offset_text: match s.account.offset_min { .Some(minutes) => bladetick.dates.format_offset(minutes), .None => "" },
+    }
+    push_screen(mut s, .SignIn)
+}
+
+pub fn submit_sign_in(mut s: State, fields: Vec<plugin.FieldEntry>) needs { plugin.Budget, plugin.Http, plugin.Store, plugin.Secrets, std.sys.Clock } {
+    cancel_token_check(mut s)
+    let token = field_text(fields, TOKEN_FIELD)
+    s.form = SignInForm { offset_text: field_text(fields, OFFSET_FIELD) }
+    let offset_min = match bladetick.dates.parse_offset(s.form.offset_text) {
+        .Some(minutes) => minutes,
+        .None => {
+            s.form.offset_error = "Use a form such as +06:00, +6, -3:30 or +0530."
+            // Switchblade clears the token field on every submit.
+            s.form.error = if token.is_empty() { "The UTC offset is not valid." } else { "The UTC offset is not valid. Correct it, then enter the token again." }
+            return
+        },
+    }
+    if token.is_empty() {
+        if !s.account.has_token {
+            s.form.error = "Enter the API token."
+        } else {
+            match try save_offset(mut s, offset_min) {
+                .Ok(_) => { s.account.error = ""; leave_sign_in(mut s) },
+                .Err(error) => s.form.error = error.message("Could not save the UTC offset."),
+            }
+        }
+        return
+    }
+    if (try plugin.Secrets.set(NEW_TOKEN_KEY, token)) is .Err(error) {
+        s.form.error = error.message("Could not save the token.")
+        return
+    }
+    match try bladetick.api.send("GET", LISTS_PATH, [], NEW_TOKEN_KEY) {
+        .Ok(id) => add_pending(mut s, id, .CheckToken { offset_min }),
+        .Err(error) => {
+            drop_new_token()
+            s.form.error = error.message("Could not send the token to TickTick.")
+        },
+    }
+}
+
+/// Stop a check that waits for its reply, and delete its token.
+pub fn cancel_token_check(mut s: State) needs { plugin.Http, plugin.Secrets } {
+    let kept: Vec<Pending> = []
+    for p in s.pending {
+        if p.work is .CheckToken { .. } {
+            plugin.Http.cancel(p.id)
+            drop_new_token()
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    s.pending = move kept
+}
+
+pub fn finish_token_check(
+    mut s: State,
+    offset_min: i64,
+    result: Result<plugin.HttpResponse, plugin.Error>,
+) needs { plugin.Budget, plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
+    match bladetick.api.read_list_count(result) {
+        .Ok(count) => {
+            let note = drop_all_pending(mut s)
+            // The user sees it on the list too.
+            s.tasks.error = note.clone()
+            let saved = try accept_token(mut s, offset_min, count)
+            drop_new_token()
+            if saved is .Err(error) {
+                if !note.is_empty() { plugin.Notify.toast(note) }
+                s.form.error = error.message("Could not save the token.")
+                if s.account.is_ready() { open_root(mut s) }
+                return
+            }
+            s.form = SignInForm {}
+            leave_sign_in(mut s)
+            plugin.Notify.toast(with_note("Signed in to TickTick", note))
+        },
+        .Err(error) => {
+            drop_new_token()
+            s.form.error = error.message()
+        },
+    }
+}
+
+/// Make the checked token the account token. The token is the first write, so when it fails the old
+/// account is unchanged. When a later write fails, the old token goes back.
+priv fn accept_token(mut s: State, offset_min: i64, count: u64) needs { plugin.Store, plugin.Secrets } fails { plugin.Error } {
+    let token = plugin.Secrets.get(NEW_TOKEN_KEY)? ?? fail plugin.Error { kind: .NotFound, detail: "The token is no longer stored. Enter it again." }
+    let old_token = plugin.Secrets.get(bladetick.api.TOKEN_KEY)?
+    plugin.Secrets.set(bladetick.api.TOKEN_KEY, token)?
+    if (try save_new_account(mut s, offset_min, count)) is .Err(error) {
+        let _ = match old_token {
+            .Some(old) => try plugin.Secrets.set(bladetick.api.TOKEN_KEY, old),
+            .None => try plugin.Secrets.delete(bladetick.api.TOKEN_KEY),
+        }
+        fail error.clone()
+    }
+    s.account.has_token = true
+    s.account.error = ""
+}
+
+priv fn with_note(text: str, note: str) -> str { if note.is_empty() { text.clone() } else { "$text. $note" } }
+
+priv fn save_new_account(mut s: State, offset_min: i64, count: u64) needs { plugin.Store } fails { plugin.Error } {
+    save_offset(mut s, offset_min)?
+    // The new token can belong to another account, so its cache starts empty.
+    plugin.Store.clear_prefix("cache/")?
+    s.account.list_count = .None
+    save_list_count(mut s, count)?
+}
+
+priv fn save_offset(mut s: State, offset_min: i64) needs { plugin.Store } fails { plugin.Error } {
+    plugin.Store.set_text(OFFSET_KEY, bladetick.dates.format_offset(offset_min))?
+    s.account.offset_min = .Some(offset_min)
+}
+
+priv fn save_list_count(mut s: State, count: u64) needs { plugin.Store } fails { plugin.Error } {
+    plugin.Store.set_text(LIST_COUNT_KEY, "$count")?
+    s.account.list_count = .Some(count)
+}
+
+pub fn count_lists(mut s: State) needs { plugin.Http } {
+    if is_counting(s) { return }
+    s.account.error = ""
+    match try bladetick.api.send("GET", LISTS_PATH, [], bladetick.api.TOKEN_KEY) {
+        .Ok(id) => add_pending(mut s, id, .CountLists),
+        .Err(error) => s.account.error = error.message("Could not send the request to TickTick."),
+    }
+}
+
+pub fn finish_count(mut s: State, result: Result<plugin.HttpResponse, plugin.Error>) needs { plugin.Store } {
+    match bladetick.api.read_list_count(result) {
+        .Ok(count) => if (try save_list_count(mut s, count)) is .Err(error) {
+            s.account.error = error.message("Could not save the list count.")
+        },
+        .Err(error) => s.account.error = error.message(),
+    }
+}
+
+/// Delete the token, the offset and the whole cache, then show the sign-in form.
+pub fn sign_out(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
+    let note = drop_all_pending(mut s)
+    let failure = (try delete_account()).err()
+    load_account(mut s)
+    if failure is .Some(error) {
+        let message = error.message("Could not delete the stored account.")
+        s.account.error = message.clone()
+        if !note.is_empty() { plugin.Notify.toast(note) }
+        s.tasks.error = note
+        if s.account.is_ready() {
+            open_root(mut s)
+        } else {
+            show_above_root(mut s, .SignIn)
+            s.form.error = message
+        }
+        return
+    }
+    show_above_root(mut s, .SignIn)
+    open_sign_in(mut s)
+    plugin.Notify.toast(with_note("Signed out of TickTick", note))
+}
+
+priv fn delete_account() needs { plugin.Store, plugin.Secrets } fails { plugin.Error } {
+    plugin.Secrets.delete(bladetick.api.TOKEN_KEY)?
+    plugin.Secrets.delete(NEW_TOKEN_KEY)?
+    let _ = plugin.Store.clear_prefix("")?
+}
+
+priv fn field_text(fields: Vec<plugin.FieldEntry>, id: str) -> str {
+    for f in fields {
+        if f.id == id {
+            return match f.value { .Text(text) => std.text.trim(text), _ => "" }
+        }
+    }
+    ""
+}
+
+priv fn is_checking(s: State) -> bool {
+    for p in s.pending { if p.work is .CheckToken { .. } { return true } }
+    false
+}
+
+priv fn is_counting(s: State) -> bool {
+    for p in s.pending { if p.work is .CountLists { return true } }
+    false
+}
+
+priv fn list_count_text(account: Account) -> str {
+    match account.list_count {
+        .Some(1) => "1 list",
+        .Some(count) => "$count lists",
+        .None => "Not counted yet",
+    }
+}
+
+/// A warning for the sign-out while TickTick has not answered a change.
+priv fn waiting_text(s: State) -> str {
+    let waiting = waiting_changes(s)
+    if waiting.is_empty() { return "" }
+    let count = s.tasks.writes.len() + (if is_adding(s) { 1u64 } else { 0 })
+    " TickTick has not confirmed ${counted(count, "change")} yet ($waiting), and a sign-out can lose ${if count == 1 { "it" } else { "them" }}."
+}
+
+priv fn account_view(s: State) -> plugin.View {
+    let offset = match s.account.offset_min { .Some(minutes) => bladetick.dates.format_offset(minutes), .None => "Not set" }
+    plugin.detail("Signed in with an API token.",
+        title: "TickTick Account",
+        loading: is_counting(s),
+        error: s.account.error.clone(),
+        metadata: [
+            plugin.meta("Lists", list_count_text(s.account)),
+            plugin.meta("UTC offset", offset),
+        ],
+        can_go_back: true,
+        actions: [
+            plugin.action("edit-account", "Change Token or UTC Offset", icon: "key"),
+            plugin.action("sign-out", "Sign Out", icon: "trash", destructive: true,
+                confirm: "Sign out of TickTick? This deletes the token, the UTC offset and the cached tasks.${waiting_text(s)}"),
+        ],
+    )
+}
+
+priv fn sign_in_view(s: State) -> plugin.View {
+    let has_token = s.account.has_token
+    plugin.form(
+        [
+            .Secret {
+                id: TOKEN_FIELD,
+                label: "API Token",
+                placeholder: if has_token { "Leave empty to keep the current token" } else { "TickTick › Settings › Account › API Token" },
+                error: "",
+            },
+            .Text {
+                id: OFFSET_FIELD,
+                label: "UTC Offset",
+                placeholder: "+06:00",
+                value: s.form.offset_text.clone(),
+                error: s.form.offset_error.clone(),
+            },
+        ],
+        title: "Sign in to TickTick",
+        submit_label: if is_checking(s) { "Checking…" } else { "Sign In" },
+        loading: is_checking(s),
+        error: s.form.error.clone(),
+        can_go_back: s.account.is_ready(),
+    )
+}

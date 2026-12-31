@@ -1,0 +1,26 @@
+namespace bladetick.dates
+
+test "parse_offset accepts the documented forms" {
+    assert parse_offset("+06:00") == .Some(360)
+    assert parse_offset("+6") == .Some(360)
+    assert parse_offset("-3:30") == .Some(-210)
+    assert parse_offset("+0530") == .Some(330)
+    assert parse_offset(" +00:00 ") == .Some(0)
+    assert parse_offset("+14:00") == .Some(840)
+    assert parse_offset("-12") == .Some(-720)
+}
+
+test "parse_offset rejects every other form" {
+    for bad in ["", "+", "6", "06:00", "Asia/Dhaka", "UTC", "+6:0", "+5:60", "+530", "+15", "-12:01", "+06:00:00", "+a", "+-6", "+:30", "+600000"] {
+        assert parse_offset(bad) is .None
+    }
+}
+
+test "format_offset writes the form that parse_offset reads" {
+    assert format_offset(360) == "+06:00"
+    assert format_offset(-210) == "-03:30"
+    assert format_offset(0) == "+00:00"
+    for minutes in [-720i64, -210, -30, 0, 45, 345, 840] {
+        assert parse_offset(format_offset(minutes)) == .Some(minutes)
+    }
+}

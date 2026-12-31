@@ -1,0 +1,10 @@
+namespace bladetick.store
+
+test "a cache is old after 10 minutes, when it is empty, and when its time is in the future" {
+    let cache = ListCache { synced_ms: 1_000_000_000 }
+    assert !cache.is_old(1_000_000_000)
+    assert !cache.is_old(1_000_600_000)
+    assert cache.is_old(1_000_600_001)
+    assert cache.is_old(999_999_999)
+    assert ListCache {}.is_old(1_000)
+}
