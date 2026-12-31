@@ -32,7 +32,14 @@ test "the reader keeps the open tasks and every field" {
         start: .Some(1440), due: .Some(1500), priority: 3, tags: ["#home"], repeat: "RRULE:FREQ=DAILY", reminders: ["TRIGGER:PT0S"],
         items: [bladetick.store.CheckItem { title: "one", done: true }, bladetick.store.CheckItem { title: "two" }],
     }
-    assert tasks[1] == bladetick.store.TaskFields { id: "c", notes: "note", all_day: true }
+    assert tasks[1] == bladetick.store.TaskFields { id: "c", notes: "note" }
+}
+
+test "a task without isAllDay has a time, as in tinytick" {
+    for flag in ["", ",\"isAllDay\":null", ",\"isAllDay\":\"x\""] {
+        assert read_all("[{\"id\":\"a\",\"dueDate\":\"2026-10-07T15:00:00.000+0000\"$flag}]") is .Ok(tasks) && !tasks[0].all_day
+    }
+    assert read_all("[{\"id\":\"a\",\"isAllDay\":true}]") is .Ok(tasks) && tasks[0].all_day
 }
 
 test "the reader accepts a plain list and a reply without tasks, and refuses anything else" {

@@ -11,9 +11,13 @@ priv const MAX_ERROR_ROWS: u64 = 5
 /// The filter reads this much of the text of a task, and this many words of the filter.
 priv const MAX_SEARCH_BYTES: u64 = 20_000
 priv const MAX_WORDS: u64 = 6
-/// Fuel to search a text for one word: a fixed part, and a part for each byte.
-priv const WORD_FUEL: u64 = 1_500
-priv const SEARCH_BYTE_FUEL: u64 = 3
+/// The most bytes of the filter text, of one word and of a list name that take part in the search.
+priv const MAX_FILTER_BYTES: u64 = 2_000
+priv const MAX_WORD_BYTES: u64 = 64
+priv const MAX_NAME_BYTES: u64 = 400
+/// Fuel for one part of the search of a long text, and to look at a task or a list.
+priv const SEARCH_PART_FUEL: u64 = 20_000
+priv const LOOK_FUEL: u64 = 300
 /// Fuel that the search must leave for the rows of the page.
 priv const PAGE_FUEL: u64 = 1_100_000
 /// Fuel to look at the dates of a task, and to sort one that is due.
@@ -53,28 +57,40 @@ struct Match {
 
 /// A word of the filter in the spellings that count as the same. The search ignores the case of ASCII
 /// letters itself, so only other letters need more than one spelling.
-priv struct FilterWord {
+pub struct FilterWord {
     spellings: Vec<str>
+}
+
+pub fn FilterWord.of(text: str) -> FilterWord {
+    let word = text[0..std.text.floor_char_boundary(text, std.num.min(text.len(), MAX_WORD_BYTES))].clone()
+    let spellings: Vec<str> = [word.clone()]
+    for b in std.bytes.of_str(word) {
+        if b < 128 { continue }
+        let low = std.text.lower(word)
+        let up = std.text.upper(word)
+        let first = std.text.floor_char_boundary(up, std.num.min(up.len(), first_char_len(up)))
+        let title = "${up[0..first]}${std.text.lower(up[first..up.len()])}"
+        // Many scripts have no upper case, and each spelling costs a search.
+        for other in [title, low, up] { if !spellings.contains(other) { spellings.push(other.clone()) } }
+        break
+    }
+    FilterWord { spellings }
+}
+
+/// True when a short text holds one of the spellings.
+pub fn FilterWord.is_in(word: FilterWord, text: str) -> bool {
+    for spelling in word.spellings {
+        let compares: u64 = 100_000
+        if bladetick.store.search_text(text, spelling, 0, mut compares) is .Found { return true }
+    }
+    false
 }
 
 priv fn filter_words(text: str) -> Vec<FilterWord> {
     let out: Vec<FilterWord> = []
-    for word in std.text.split_whitespace(text) {
+    for word in std.text.split_whitespace(text[0..std.text.floor_char_boundary(text, std.num.min(text.len(), MAX_FILTER_BYTES))]) {
         if out.len() == MAX_WORDS { break }
-        let spellings: Vec<str> = [word.clone()]
-        for b in std.bytes.of_str(word) {
-            if b >= 128 {
-                let low = std.text.lower(word)
-                let up = std.text.upper(word)
-                let first = std.text.floor_char_boundary(up, std.num.min(up.len(), first_char_len(up)))
-                let rest = std.text.lower(up[first..up.len()])
-                spellings.push("${up[0..first]}$rest")
-                spellings.push(low)
-                spellings.push(up)
-                break
-            }
-        }
-        out.push(FilterWord { spellings })
+        out.push(FilterWord.of(word))
     }
     out
 }
@@ -85,9 +101,45 @@ priv fn first_char_len(text: str) -> u64 {
     at
 }
 
-priv fn has_word(text: str, word: FilterWord) -> bool {
-    for spelling in word.spellings { if (try std.text.find_fold_from(text, spelling, 0)) is .Ok(_) { return true } }
-    false
+/// Fuel for a loop that can need more than one event. It looks at the real fuel of the event again and
+/// again, because the costs that the loop gives to `take` are estimates.
+pub struct Meter {
+    /// Fuel that must be left for the work after the loop.
+    pub reserve: u64
+    priv free: u64 = 0
+}
+
+/// The most fuel between two looks at the real fuel. One look costs 7,800.
+priv const METER_FUEL: u64 = 150_000
+
+/// Use `fuel` of the event. False when the event does not have it, and then the loop must stop.
+pub fn Meter.take(mut meter: Meter, fuel: u64) -> bool needs { plugin.Budget } {
+    if meter.free < fuel {
+        let left = plugin.Budget.remaining()
+        meter.free = if left > meter.reserve { std.num.min(left - meter.reserve, std.num.max(METER_FUEL, fuel)) } else { 0 }
+        if meter.free < fuel { return false }
+    }
+    meter.free -= fuel
+    true
+}
+
+/// True when `text` holds one of the spellings, and None when the fuel of this event ends first.
+/// `place` then says where to go on.
+priv fn has_word(text: str, word: FilterWord, mut place: bladetick.store.FilterPlace, mut meter: Meter) -> Option<bool> needs { plugin.Budget } {
+    while place.spelling < word.spellings.len() {
+        if !meter.take(SEARCH_PART_FUEL) { return .None }
+        let compares = (SEARCH_PART_FUEL - bladetick.store.SEARCH_CALL_FUEL) / bladetick.store.COMPARE_FUEL
+        let found = bladetick.store.search_text(text, word.spellings[place.spelling], place.at, mut compares)
+        // A short text needs a small part only.
+        meter.free += compares * bladetick.store.COMPARE_FUEL
+        match found {
+            .Found => { place.spelling = 0; place.at = 0; return .Some(true) },
+            .Paused { at } => place.at = at,
+            .Absent => { place.spelling += 1; place.at = 0 },
+        }
+    }
+    place.spelling = 0
+    .Some(false)
 }
 
 /// The days that a task covers: its first day and its due day. None for a task without a date.
@@ -108,7 +160,8 @@ pub fn refresh_rows(mut s: State) -> bool needs { std.sys.Clock, plugin.Budget }
     let offset = s.account.offset_min ?? 0
     s.tasks.today = bladetick.dates.day_of(bladetick.dates.local_minute(clock_ms(), offset))
     let text = filter_text(s)
-    if text != s.tasks.filter {
+    if text != s.tasks.filter || s.tasks.filter_number == 0 {
+        s.tasks.filter_words = filter_words(text)
         s.tasks.filter = text
         s.tasks.filter_number += 1
     }
@@ -119,7 +172,8 @@ pub fn refresh_rows(mut s: State) -> bool needs { std.sys.Clock, plugin.Budget }
     // Both sorts keep the order of equal rows.
     std.sort.sort_by_key(mut found, |m| m.title)
     std.sort.sort_by_key(mut found, |m| m.key)
-    let whole = s.tasks.filter.is_empty() || keep_matches(mut s.tasks, mut found)
+    let whole = s.tasks.filter_words.is_empty() || keep_matches(mut s.tasks, mut found)
+    s.tasks.searching = !whole
     let place = find_selected(s.tasks, found)
     // The selected task can be in the part that is not searched yet. Then the old rows stay.
     if !whole && !s.tasks.selected.is_empty() && place is .None { return false }
@@ -135,47 +189,65 @@ pub fn refresh_rows(mut s: State) -> bool needs { std.sys.Clock, plugin.Budget }
     whole
 }
 
-/// Drop the tasks that do not hold every word of the filter. A task remembers the answer, so a later
-/// call searches new tasks only. False when the fuel of this event ends first: `found` then holds the
-/// matches up to that place.
+/// Drop the tasks that do not hold every word of the filter. A task and a list remember the answer, so a
+/// later call goes on where this one stops. False when the fuel of this event ends first: `found` then
+/// holds the matches up to that place.
 priv fn keep_matches(mut t: TaskState, mut found: Vec<Match>) -> bool needs { plugin.Budget } {
-    let words = filter_words(t.filter)
-    let left: Vec<Vec<FilterWord>> = []
-    for list in t.lists {
-        let rest: Vec<FilterWord> = []
-        for word in words { if !has_word(list.name, word) { rest.push(word.clone()) } }
-        left.push(rest)
-    }
-    let budget = plugin.Budget.remaining()
-    let limit = if budget > PAGE_FUEL { budget - PAGE_FUEL } else { 0 }
-    let spent: u64 = 0
+    let meter = Meter { reserve: PAGE_FUEL }
     let kept: Vec<Match> = []
     let whole = true
     for m in found {
         let i = m.list.to_u64()
         let j = m.at.to_u64()
-        spent += 300
-        if t.lists[i].tasks[j].filter_number != t.filter_number {
-            if spent > limit { whole = false; break }
-            let hit = has_words(t.lists[i].tasks[j], left[i], mut spent)
-            t.lists[i].tasks[j].filter_number = t.filter_number
-            t.lists[i].tasks[j].filter_hit = hit
+        if !meter.take(LOOK_FUEL) { whole = false; break }
+        if t.lists[i].tasks[j].filter.number != t.filter_number {
+            t.lists[i].tasks[j].filter = bladetick.store.FilterPlace { number: t.filter_number }
         }
-        if t.lists[i].tasks[j].filter_hit { kept.push(m) }
+        if !t.lists[i].tasks[j].filter.done {
+            if !find_words_left(mut t.lists[i], t.filter_words, t.filter_number, mut meter) { whole = false; break }
+            if !search_task(mut t.lists[i], j, t.filter_words, mut meter) { whole = false; break }
+        }
+        if t.lists[i].tasks[j].filter.hit { kept.push(m) }
     }
     found = move kept
     whole
 }
 
-/// True when the title, tags, checklist and notes of a task hold every word.
-priv fn has_words(task: bladetick.store.Task, words: Vec<FilterWord>, mut spent: u64) -> bool {
-    let end = std.text.floor_char_boundary(task.raw, std.num.min(task.raw.len(), task.text_at + MAX_SEARCH_BYTES))
-    let text = task.raw[task.text_at..end]
-    for word in words {
-        spent += word.spellings.len() * (WORD_FUEL + text.len() * SEARCH_BYTE_FUEL)
-        if !has_word(text, word) { return false }
+/// Find the words that the name of a list does not hold. Each task of the list must have these. False
+/// when the fuel of this event ends first.
+priv fn find_words_left(mut list: TaskList, words: Vec<FilterWord>, number: u64, mut meter: Meter) -> bool needs { plugin.Budget } {
+    if list.filter.number != number {
+        list.filter = bladetick.store.FilterPlace { number }
+        list.words_left = []
     }
-    true
+    let place = list.filter
+    let name = list.name[0..std.text.floor_char_boundary(list.name, std.num.min(list.name.len(), MAX_NAME_BYTES))]
+    let whole = true
+    while place.word < words.len() {
+        let has = has_word(name, words[place.word], mut place, mut meter) ?? { whole = false; break }
+        if !has { list.words_left.push(place.word) }
+        place.word += 1
+    }
+    list.filter = place
+    whole
+}
+
+/// Look for the words that the list name does not hold in the title, tags, checklist and notes of
+/// a task. False when the fuel of this event ends first.
+priv fn search_task(mut list: TaskList, at: u64, words: Vec<FilterWord>, mut meter: Meter) -> bool needs { plugin.Budget } {
+    let place = list.tasks[at].filter
+    let task = list.tasks[at]
+    let end = std.text.floor_char_boundary(task.raw, std.num.min(task.raw.len(), task.text_at + MAX_SEARCH_BYTES))
+    let whole = true
+    place.hit = true
+    while place.word < list.words_left.len() {
+        let has = has_word(task.raw[task.text_at..end], words[list.words_left[place.word]], mut place, mut meter) ?? { whole = false; break }
+        if !has { place.hit = false; break }
+        place.word += 1
+    }
+    place.done = whole
+    list.tasks[at].filter = place
+    whole
 }
 
 /// The text in the search box, unless Add Task has left it there.
@@ -294,6 +366,8 @@ pub struct ErrorRow {
 /// One row for each list that did not sync.
 pub fn error_rows(t: TaskState) -> Vec<ErrorRow> {
     let out: Vec<ErrorRow> = []
+    // The first match is not known yet. An error row in its place would take the selection.
+    if t.searching && t.cards.is_empty() { return out }
     if !t.sync_error.is_empty() { out.push(ErrorRow { id: ERROR_ROW, title: "The lists did not sync", reason: t.sync_error.clone() }) }
     if t.too_many { out.push(ErrorRow { id: "${ERROR_ROW}many", title: "Too many tasks for one list", reason: "Some due tasks are only in TickTick." }) }
     let more: u64 = 0

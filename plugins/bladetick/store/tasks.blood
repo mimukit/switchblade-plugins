@@ -73,9 +73,22 @@ pub struct Task {
     pub text_at: u64
     /// The part of the stored list that has this task.
     pub part: u64 = 0
-    /// The last filter that searched this task, and its answer.
-    pub filter_number: u64 = 0
-    pub filter_hit: bool = false
+    pub filter: FilterPlace = FilterPlace {}
+    /// The step of the last Inbox request that has looked at this task, see `keep_outside`.
+    pub looked_at: u64 = 0
+}
+
+/// How far a filter has searched one task. The search of a long text takes more than one event.
+@derive(Copy, Eq)
+pub struct FilterPlace {
+    /// The filter, or 0. The search starts again for another one.
+    pub number: u64 = 0
+    pub done: bool = false
+    pub hit: bool = false
+    /// The word, its spelling and the byte where the search goes on.
+    pub word: u64 = 0
+    pub spelling: u64 = 0
+    pub at: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -402,11 +415,15 @@ pub fn drop_mark(list_id: str) needs { plugin.Store } {
     let _ = try plugin.Store.delete(mark_key(list_id))
 }
 
-/// The lists whose last write had no reply.
-pub fn load_marks() -> Vec<str> needs { plugin.Store } {
+/// The most marks that a launch reads. Each one takes about 18,000 fuel.
+priv const MAX_MARKS: u64 = 40
+
+/// The lists whose last write had no reply. False when there are more, and then any list can be one.
+pub fn load_marks() -> (Vec<str>, bool) needs { plugin.Store } {
     let out: Vec<str> = []
-    for entry in (try plugin.Store.scan(MARKS, "", 512)).ok() ?? [] {
+    for entry in (try plugin.Store.scan(MARKS, "", MAX_MARKS.to_u32() + 1)).ok() ?? [] {
         out.push(entry.key[MARKS.len()..entry.key.len()].clone())
     }
-    out
+    let all = out.len() <= MAX_MARKS
+    (out, all)
 }

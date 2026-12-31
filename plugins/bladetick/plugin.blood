@@ -27,8 +27,8 @@ pub enum Work {
     LoadTags
     /// Create the task that `line` describes.
     AddTask { title: str, keep_open: bool, list_id: str }
-    /// Replace the tasks of a list. `window` marks the second way to get the Inbox.
-    SyncTasks { list_id: str, asked_at: u64, window: bool }
+    /// Replace the tasks of a list. `window` is the first day of the second way to get the Inbox.
+    SyncTasks { list_id: str, asked_at: u64, window: Option<i64> }
     /// Complete or reopen a task.
     WriteTask { write_id: u64 }
 }
@@ -71,7 +71,7 @@ pub fn init(ctx: plugin.InitContext) -> State needs {
     load_account(mut s)
     if s.account.is_ready() {
         open_root(mut s)
-        if top_screen(s) is .Add { settle(mut s) } else { work(mut s) }
+        if top_screen(s) is .Add { refresh_add(mut s); settle(mut s) } else { work(mut s) }
     } else {
         open_sign_in(mut s)
     }
@@ -114,10 +114,10 @@ priv fn handle(mut s: State, ev: plugin.Event) needs {
             if text != s.query { change_line(mut s); s.tasks.left_text = "" }
             s.query = text.clone()
             // Switchblade moves to the first row after typing and sends no Select event.
-            if top_screen(s) is .Tasks { s.tasks.error = ""; select_first(mut s.tasks) } else { s.selected = PREVIEW_ROW }
+            if top_screen(s) is .Tasks { clear_failures(mut s.tasks); select_first(mut s.tasks) } else { s.selected = PREVIEW_ROW }
         },
         .Select { id } => if top_screen(s) is .Tasks { select_row(mut s.tasks, id) } else { s.selected = id.clone() },
-        .Action { id, item_id } => { s.tasks.error = ""; match id {
+        .Action { id, item_id } => { if shows_tasks(s) { clear_failures(mut s.tasks) }; match id {
             "open" => open_task(mut s, item_id),
             "complete" => {
                 let task_id = action_task(s, item_id)
@@ -155,8 +155,7 @@ priv fn handle(mut s: State, ev: plugin.Event) needs {
         // The window can show again a long time after it closed.
         .Resume => {
             s.hidden = false
-            s.tasks.stale = true
-            if top_screen(s) is .Add { update_lists(mut s) } else if s.account.is_ready() { start_due_sync(mut s) }
+            if top_screen(s) is .Add { update_lists(mut s) } else { show_tasks_again(mut s) }
         },
         .HttpDone { id, result } => {
             let work = take_pending(mut s, id) ?? return
@@ -200,9 +199,20 @@ pub fn show_above_root(mut s: State, screen: Screen) {
     push_screen(mut s, screen)
 }
 
-priv fn go_back(mut s: State) needs { plugin.Http, plugin.Secrets } {
+priv fn go_back(mut s: State) needs { plugin.Http, plugin.Secrets, std.sys.Clock } {
     if top_screen(s) is .SignIn { cancel_token_check(mut s) }
     if s.screens.len() > 1 { let _ = try s.screens.pop() }
+    if shows_tasks(s) { show_tasks_again(mut s) }
+}
+
+/// The list or one of its tasks is on top, so the user sees `tasks.error`.
+priv fn shows_tasks(s: State) -> bool { top_screen(s) is .Tasks | .Task }
+
+/// The list is on top again, after another screen or a closed window. The search text, the day and the
+/// age of the tasks can be different now.
+pub fn show_tasks_again(mut s: State) needs { plugin.Http, std.sys.Clock } {
+    s.tasks.stale = true
+    if s.account.is_ready() { start_due_sync(mut s) }
 }
 
 pub fn add_pending(mut s: State, id: plugin.ReqId, work: Work) {
@@ -211,12 +221,15 @@ pub fn add_pending(mut s: State, id: plugin.ReqId, work: Work) {
 
 /// Cancel every request, so that no reply for the current account can arrive later. Call it before the
 /// account changes or goes away. Work that a later screen tracks outside `pending` must also end here.
-pub fn drop_all_pending(mut s: State) needs { plugin.Http } {
+/// The result names the changes that were on their way, or is "". The caller must show it.
+pub fn drop_all_pending(mut s: State) -> str needs { plugin.Http } {
+    let waiting = waiting_changes(s)
     warn_cancelled_add(mut s)
     for p in s.pending { plugin.Http.cancel(p.id) }
     s.pending = []
     // `open_root` reads the tasks again when the account stays.
     s.tasks = TaskState {}
+    if waiting.is_empty() { "" } else { "The change of $waiting may not be in TickTick." }
 }
 
 /// Remove and return the work that waits for `id`.

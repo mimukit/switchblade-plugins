@@ -578,6 +578,8 @@ test "a large reply with a long text stays inside the fuel limit of an event" {
         // Enter with the most lists and a line that was not read in this minute.
         l.now_ms += 60_000
         l.reply(l.requests[0].id, 200, lists_reply(170))
+        // Switchblade draws a frame before the next key.
+        l.run_frames()
         l.now_ms += 60_000
         l.press("cmd+enter")
         assert within_limits(l)

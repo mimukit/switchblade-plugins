@@ -4,25 +4,25 @@ namespace bladetick_harness
 
 priv const API: str = "https://api.ticktick.com/open/v1"
 
-priv fn within_task_limits(l: harness.Launcher) -> bool {
+fn within_task_limits(l: harness.Launcher) -> bool {
     l.trap == "" && l.event_fuel < 4_800_000 && l.view_fuel < 1_900_000
 }
 
 /// The paths of the open requests, in the order that the plugin sent them.
-priv fn paths(l: harness.Launcher) -> Vec<str> {
+fn paths(l: harness.Launcher) -> Vec<str> {
     let out: Vec<str> = []
     for r in l.requests { out.push("${r.method} ${r.url[API.len()..r.url.len()]}") }
     out
 }
 
-priv fn lists_json(ids: Vec<str>) -> str {
+fn lists_json(ids: Vec<str>) -> str {
     let out: Vec<str> = []
     for id in ids { out.push("{\"id\":\"$id\",\"name\":\"List $id\"}") }
     "[${std.text.join(out, ",")}]"
 }
 
 /// A disk with a fresh cache of these lists, each with its tasks as JSON.
-priv fn cached(lists: Vec<(str, Vec<str>)>) -> harness.Disk needs { std.sys.Fs, plugin.host.Entropy } {
+fn cached(lists: Vec<(str, Vec<str>)>) -> harness.Disk needs { std.sys.Fs, plugin.host.Entropy } {
     let l = open_tasks(new_disk())
     let ids: Vec<str> = []
     for list in lists { if list.0 != "inbox" { ids.push(list.0.clone()) } }
@@ -39,18 +39,18 @@ priv fn cached(lists: Vec<(str, Vec<str>)>) -> harness.Disk needs { std.sys.Fs, 
 }
 
 /// Five tasks that are due today, in one list.
-priv fn five() -> harness.Disk needs { std.sys.Fs, plugin.host.Entropy } {
+fn five() -> harness.Disk needs { std.sys.Fs, plugin.host.Entropy } {
     cached([("p1", [
         task_json("a", "p1", "Alpha", 7), task_json("b", "p1", "Bravo", 7), task_json("c", "p1", "Charlie", 7),
         task_json("d", "p1", "Delta", 7), task_json("e", "p1", "Echo", 7),
     ])])
 }
 
-priv fn list_error(l: harness.Launcher, id: str) -> str {
+fn list_error(l: harness.Launcher, id: str) -> str {
     match l.row("error:$id") { .Some(row) => "${row.title}: ${row.subtitle}", .None => "" }
 }
 
-priv fn is_loading(l: harness.Launcher) -> bool {
+fn is_loading(l: harness.Launcher) -> bool {
     match l.view { .List(list) => list.loading, .Detail(detail) => detail.loading, _ => false }
 }
 
@@ -167,7 +167,7 @@ test "the Inbox has a second way when the first one fails" {
         l.press("cmd+shift+r")
         assert answer(mut l, "/project", 200, "[]")
         assert answer(mut l, "/tag", 200, "[]")
-        assert answer(mut l, "/inbox/data", 500, "")
+        assert answer(mut l, "/inbox/data", 404, "")
         assert answer(mut l, "/undone", 500, "")
         assert l.row_ids() == ["i", "error:inbox"]
     }
@@ -506,12 +506,13 @@ test "a failed complete puts the row back and shows the error" {
         assert l.row_ids() == ["a", "b", "c", "d", "e"]
         assert l.error().contains("Could not complete “Alpha”") && l.error().contains("Wait one minute")
         assert l.selected_id() == "b"
-        assert l.disk().store_value("cache/mark/p1") is .None
+        // Only TickTick knows the state of the task now, so the list syncs.
+        assert l.disk().store_value("cache/mark/p1") is .Some(_) && paths(l) == ["GET /project/p1/data"]
         // The failed complete has no undo, and the next key hides the error.
         l.press("cmd+z")
-        assert l.requests.is_empty()
+        assert l.requests.len() == 1
         l.press("cmd+enter")
-        assert l.error() == "" && paths(l) == ["POST /project/p1/task/b/complete"]
+        assert l.error() == "" && paths(l) == ["GET /project/p1/data", "POST /project/p1/task/b/complete"]
         assert open_tasks(l.close()).row_ids().contains("a")
     }
 }
@@ -579,13 +580,13 @@ test "an undo waits for its complete, and the task ends open" {
             assert answer(mut l, "/complete", status, "")
             // After a refusal the task is still open, so there is nothing to undo.
             if status == 404 {
-                assert l.requests.is_empty()
+                assert paths(l) == ["GET /project/p1/data"]
             } else {
                 assert paths(l) == ["POST /task/a"]
                 assert answer(mut l, "/task/a", 200, "")
             }
             assert l.row_ids().len() == 5 && l.error() == ""
-            if status == 503 { assert paths(l) == ["GET /project/p1/data"] } else { assert l.disk().store_value("cache/mark/p1") is .None }
+            if status != 200 { assert paths(l) == ["GET /project/p1/data"] } else { assert l.disk().store_value("cache/mark/p1") is .None }
         }
         // Complete, undo and complete again: each request waits for the one before it.
         let l = open_tasks(five())

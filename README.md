@@ -26,7 +26,7 @@ Run "Tasks" in Switchblade. The list shows Overdue and Today from a cache on thi
 | `⌘⇧U` | Open the TickTick account |
 | `Esc` | Clear the filter, then go back or close |
 
-A page has 50 tasks, and the "Show More" row opens the next page. With more than about 1,000 due tasks, the list shows a part of them and says so. A list that does not sync keeps its old tasks and shows a row at the end with the reason. Press `↵` on that row to try again. When you complete a repeating task, the list loads its next date, and there is no undo for it.
+A page has 50 tasks, and the "Show More" row opens the next page. With more than about 1,000 due tasks, the list shows a part of them and says so. A list that does not sync keeps its old tasks and shows a row at the end with the reason. Press `↵` on that row to try again. When TickTick refuses the Inbox request, the plugin asks for 14 days only, keeps the other cached Inbox tasks, and says so in such a row. When you complete a repeating task, the list loads its next date, and there is no undo for it.
 
 After `⌘N`, the text of the new task stays in the search box, because a plugin cannot clear it. The list ignores that text. Press `Esc` to clear it.
 

@@ -225,7 +225,8 @@ priv fn texts_or_empty(mut p: std.json.Pull, prefix: str) -> Vec<str> fails { st
 priv fn pull_task(mut p: std.json.Pull) -> Option<bladetick.store.TaskFields> fails { std.json.Bad } {
     let task = bladetick.store.TaskFields {}
     let open = true
-    let all_day: Option<bool> = .None
+    // A task without the flag has a time, as in tinytick.
+    let all_day = false
     let desc: str = ""
     p.enter_object()?
     while p.next_field_key()? is .Some(key) {
@@ -235,7 +236,7 @@ priv fn pull_task(mut p: std.json.Pull) -> Option<bladetick.store.TaskFields> fa
         else if std.json.key_eq(key, "content") { task.notes = text_or_empty(mut p)? }
         else if std.json.key_eq(key, "desc") { desc = text_or_empty(mut p)? }
         else if std.json.key_eq(key, "isAllDay") {
-            if p.peek_kind()? is .Bool { all_day = .Some(p.read_bool()?) } else { p.skip_value()? }
+            if p.peek_kind()? is .Bool { all_day = p.read_bool()? } else { p.skip_value()? }
         }
         else if std.json.key_eq(key, "startDate") { task.start = time_or_none(mut p)? }
         else if std.json.key_eq(key, "dueDate") { task.due = time_or_none(mut p)? }
@@ -253,7 +254,7 @@ priv fn pull_task(mut p: std.json.Pull) -> Option<bladetick.store.TaskFields> fa
         else { p.skip_value()? }
     }
     if !open || task.id.is_empty() || task.id.len() > MAX_ID || task.project_id.len() > MAX_ID { return .None }
-    task.all_day = all_day ?? true
+    task.all_day = all_day
     task.notes = std.text.trim(if task.notes.is_empty() { desc } else { task.notes.clone() })
     .Some(task)
 }

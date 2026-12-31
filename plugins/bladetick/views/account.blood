@@ -122,17 +122,20 @@ pub fn finish_token_check(
 ) needs { plugin.Budget, plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
     match bladetick.api.read_list_count(result) {
         .Ok(count) => {
-            drop_all_pending(mut s)
+            let note = drop_all_pending(mut s)
+            // The user sees it on the list too.
+            s.tasks.error = note.clone()
             let saved = try accept_token(mut s, offset_min, count)
             drop_new_token()
             if saved is .Err(error) {
+                if !note.is_empty() { plugin.Notify.toast(note) }
                 s.form.error = error.message("Could not save the token.")
                 if s.account.is_ready() { open_root(mut s) }
                 return
             }
             s.form = SignInForm {}
             leave_sign_in(mut s)
-            plugin.Notify.toast("Signed in to TickTick")
+            plugin.Notify.toast(with_note("Signed in to TickTick", note))
         },
         .Err(error) => {
             drop_new_token()
@@ -157,6 +160,8 @@ priv fn accept_token(mut s: State, offset_min: i64, count: u64) needs { plugin.S
     s.account.has_token = true
     s.account.error = ""
 }
+
+priv fn with_note(text: str, note: str) -> str { if note.is_empty() { text.clone() } else { "$text. $note" } }
 
 priv fn save_new_account(mut s: State, offset_min: i64, count: u64) needs { plugin.Store } fails { plugin.Error } {
     save_offset(mut s, offset_min)?
@@ -196,12 +201,14 @@ pub fn finish_count(mut s: State, result: Result<plugin.HttpResponse, plugin.Err
 
 /// Delete the token, the offset and the whole cache, then show the sign-in form.
 pub fn sign_out(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
-    drop_all_pending(mut s)
+    let note = drop_all_pending(mut s)
     let failure = (try delete_account()).err()
     load_account(mut s)
     if failure is .Some(error) {
         let message = error.message("Could not delete the stored account.")
         s.account.error = message.clone()
+        if !note.is_empty() { plugin.Notify.toast(note) }
+        s.tasks.error = note
         if s.account.is_ready() {
             open_root(mut s)
         } else {
@@ -212,7 +219,7 @@ pub fn sign_out(mut s: State) needs { plugin.Budget, plugin.Http, plugin.Store, 
     }
     show_above_root(mut s, .SignIn)
     open_sign_in(mut s)
-    plugin.Notify.toast("Signed out of TickTick")
+    plugin.Notify.toast(with_note("Signed out of TickTick", note))
 }
 
 priv fn delete_account() needs { plugin.Store, plugin.Secrets } fails { plugin.Error } {
@@ -248,6 +255,14 @@ priv fn list_count_text(account: Account) -> str {
     }
 }
 
+/// A warning for the sign-out while TickTick has not answered a change.
+priv fn waiting_text(s: State) -> str {
+    let waiting = waiting_changes(s)
+    if waiting.is_empty() { return "" }
+    let count = s.tasks.writes.len() + (if is_adding(s) { 1u64 } else { 0 })
+    " TickTick has not confirmed ${counted(count, "change")} yet ($waiting), and a sign-out can lose ${if count == 1 { "it" } else { "them" }}."
+}
+
 priv fn account_view(s: State) -> plugin.View {
     let offset = match s.account.offset_min { .Some(minutes) => bladetick.dates.format_offset(minutes), .None => "Not set" }
     plugin.detail("Signed in with an API token.",
@@ -262,7 +277,7 @@ priv fn account_view(s: State) -> plugin.View {
         actions: [
             plugin.action("edit-account", "Change Token or UTC Offset", icon: "key"),
             plugin.action("sign-out", "Sign Out", icon: "trash", destructive: true,
-                confirm: "Sign out of TickTick? This deletes the token, the UTC offset and the cached tasks."),
+                confirm: "Sign out of TickTick? This deletes the token, the UTC offset and the cached tasks.${waiting_text(s)}"),
         ],
     )
 }

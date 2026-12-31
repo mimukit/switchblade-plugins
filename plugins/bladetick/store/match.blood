@@ -1,0 +1,60 @@
+/// A text search with a known highest cost. The search of the standard library slows down to hundreds
+/// of fuel per byte when a text has many near matches, for example the same script or the same word
+/// ends. This one compares 16 places at a time, counts each compare, and can stop and go on later.
+namespace bladetick.store
+
+/// The most fuel of one compare, and of one call before its first compare.
+pub const COMPARE_FUEL: u64 = 26
+pub const SEARCH_CALL_FUEL: u64 = 400
+
+@derive(Eq, Copy)
+pub enum Search {
+    Found
+    Absent
+    /// The compares ran out. Go on at this place.
+    Paused { at: u64 }
+}
+
+/// Look for `word` in `text` from the place `from`, and ignore the case of ASCII letters. `compares` is
+/// the allowance, and what is left of it after the call.
+pub fn search_text(text: str, word: str, from: u64, mut compares: u64) -> Search {
+    let t: [u8] = text
+    let w: [u8] = word
+    let m = w.len()
+    if m == 0 { return .Found }
+    if m > t.len() { return .Absent }
+    let last = t.len() - m
+    let at = from
+    if last < 15 {
+        // Fewer than 16 places to try.
+        while at <= last {
+            if compares < m { return .Paused { at } }
+            let k = m
+            while k > 0 && std.text.ascii_lower(t[at + k - 1]) == std.text.ascii_lower(w[k - 1]) { k -= 1; compares -= 1 }
+            if k == 0 { return .Found }
+            compares -= 1
+            at += 1
+        }
+        return .Absent
+    }
+    while at <= last {
+        if compares < m { return .Paused { at } }
+        // The last block repeats some places of the one before it.
+        let block = std.num.min(at, last - 15)
+        // The last bytes of a word differ more often than the first ones in a script with 3 bytes for
+        // each letter.
+        let k = m
+        let hits: u32 = 0xffff
+        while k > 0 && hits != 0 {
+            k -= 1
+            compares -= 1
+            let c = std.text.ascii_lower(w[k])
+            let v = std.simd.u8x16.load(t, block + k)
+            if std.text.is_ascii_lower(c) { v = v | std.simd.u8x16.splat(32) }
+            hits = hits & (v == std.simd.u8x16.splat(c)).bitmask()
+        }
+        if hits != 0 { return .Found }
+        at = block + 16
+    }
+    .Absent
+}

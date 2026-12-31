@@ -31,7 +31,7 @@ Phases 5 and 6 are later work. They add date and priority changes, and checklist
 | Date parser | Adapt Switchblade's own parser: `src/calendar/calendar_create.blood` and the `dt_*` helpers in `src/calc/`. It is MIT, has tests, takes a UTC offset, and returns the text range of each match. The copied files keep the license notice. |
 | Forms | Dates are typed text with the parsed result shown, because plugin forms have no date field. Tags use a pushed list, because forms have no multi-select. |
 | Cache | One `plugin.Store` key per TickTick list, plus one for the lists, tags and sync time. A change rewrites one key, not the whole snapshot. Phase 4 measured about 30 fuel for each byte of a store write, so a list has a small head key and one key for each 40 KB of its tasks. |
-| Failed write | The cache change reverts and the error shows. No offline queue. Same as tinytick. |
+| Failed write | The cache change reverts, the error shows, and the list syncs, because only TickTick knows the state of the task then. No offline queue. |
 | First version | Phases 1 to 4, then the live check. The owner uses it, then decides on Phases 5 and 6. |
 | Selected row | `State` holds the selected ID, and `draw` always sets it on the list. After a filter change the plugin selects the first row, because Switchblade moves to row 1 and sends no `Event.Select` (`app_refresh_results`). After a complete, it selects the next row. |
 | `↵` on a task | Opens the task, as in tinytick. `⌘↵` completes. In the first version the task screen is a read-only `Detail` view. |
