@@ -1,0 +1,398 @@
+/// The Quick Add grammar. It turns one line such as `call bank tomorrow 3pm !high #admin ~Personal`
+/// into a draft, and a draft into the body for `POST /open/v1/task`.
+///
+/// It matches tinytick's `src/parse/quickadd.ts` and scans words, because Blood has no regular
+/// expressions.
+namespace bladetick.parse
+
+/// One task as the line describes it. Times are local minutes, see `bladetick.dates`.
+@derive(Eq)
+pub struct Draft {
+    pub title: str = ""
+    pub due: Option<i64> = .None
+    /// The start of a range.
+    pub start: Option<i64> = .None
+    pub all_day: bool = true
+    /// A TickTick `repeatFlag`, or "".
+    pub repeat: str = ""
+    pub repeat_label: str = ""
+    /// A TickTick reminder trigger, or "".
+    pub reminder: str = ""
+    pub reminder_label: str = ""
+    /// 0 none, 1 low, 3 medium, 5 high.
+    pub priority: Option<i64> = .None
+    /// The text after `~`. `resolve_list` finds the list.
+    pub list_query: str = ""
+    pub tags: Vec<str> = []
+    pub items: Vec<str> = []
+}
+
+/// Read a line. With `keep_dates`, date and repeat words stay in the title.
+pub fn parse_quick_add(input: str, now: i64, keep_dates: bool) -> Draft {
+    let d = Draft {}
+    let text = input.clone()
+    if (try input.find("::")).ok() is .Some(at) {
+        text = input[0..at].clone()
+        let checklist = input[(at + 2)..input.len()].clone()
+        for item in checklist.split(";") {
+            let title = std.text.trim(item)
+            if !title.is_empty() { d.items.push(title) }
+        }
+    }
+    let words = split_words(text, mut d)
+    if d.list_query.is_empty() { take_list(mut d, mut words) }
+    take_priority(mut d, mut words)
+    take_tags(mut d, mut words)
+    take_reminder(mut d, mut words)
+    if !keep_dates { take_dates(mut d, mut words, now) }
+    d.title = title_of(words)
+    d
+}
+
+/// Split the line at spaces. Quoted text and escaped characters stay as they are and never match a
+/// token. The first `~"list name"` goes into the draft.
+priv fn split_words(text: str, mut d: Draft) -> Vec<bladetick.dates.Word> {
+    let words: Vec<bladetick.dates.Word> = []
+    let word: str = ""
+    // True when the current word has quoted or escaped text.
+    let literal = false
+    // The start of the text that is not in `word` yet.
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_space(b) {
+            word.push(text[from..i])
+            push_word(mut words, word, literal)
+            word = ""
+            literal = false
+            from = i + 1
+        } else if b == '\\' && i + 1 < text.len() && is_escapable(text.byte(i + 1)) {
+            word.push(text[from..i])
+            literal = true
+            // The escaped character is the first one of the next piece.
+            from = i + 1
+            i += 1
+        } else if b == '"' && closing_quote(text, i + 1) is .Some(end) {
+            word.push(text[from..i])
+            if word == "~" && !literal && d.list_query.is_empty() && end > i + 1 {
+                d.list_query = std.text.trim(text[(i + 1)..end])
+                word = ""
+            } else {
+                word.push(unescape(text[(i + 1)..end].clone()))
+                literal = true
+            }
+            i = end
+            from = end + 1
+        }
+        i += 1
+    }
+    if from < text.len() { word.push(text[from..text.len()]) }
+    push_word(mut words, word, literal)
+    words
+}
+
+priv fn push_word(mut words: Vec<bladetick.dates.Word>, text: str, literal: bool) {
+    if literal {
+        words.push(bladetick.dates.Word { text: text.clone(), low: "" })
+    } else if !text.is_empty() {
+        words.push(bladetick.dates.Word.of(text))
+    }
+}
+
+priv fn is_escapable(b: u8) -> bool {
+    b == '#' || b == '~' || b == '!' || b == '"' || b == '\\' || b == ':'
+}
+
+/// The position of the quote that closes the one before `from`.
+priv fn closing_quote(text: str, from: u64) -> Option<u64> {
+    let at = from
+    loop {
+        let end = (try text.find_from("\"", at)).ok() ?? return .None
+        // An odd number of backslashes escapes the quote.
+        let slashes: u64 = 0
+        while end > from + slashes && text.byte(end - 1 - slashes) == '\\' { slashes += 1 }
+        if slashes % 2 == 0 { return .Some(end) }
+        at = end + 1
+    }
+}
+
+priv fn unescape(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) == '\\' && is_escapable(text.byte(i + 1)) {
+            out.push(text[from..i])
+            from = i + 1
+            i += 1
+        }
+        i += 1
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// The words as one line, with one space between them.
+priv fn title_of(words: Vec<bladetick.dates.Word>) -> str {
+    let out: str = ""
+    for w in words {
+        for part in w.text.split(" ") {
+            if part.is_empty() { continue }
+            if !out.is_empty() { out.push(" ") }
+            out.push(part)
+        }
+    }
+    out
+}
+
+priv fn cut_words(mut words: Vec<bladetick.dates.Word>, span: bladetick.dates.WordSpan) {
+    let kept = words.slice(0, span.first)
+    for i in (span.first + span.count)..words.len() { kept.push(words[i].clone()) }
+    words = move kept
+}
+
+/// True when the word is not quoted and starts with `mark` and one more character.
+priv fn has_mark(w: bladetick.dates.Word, mark: u8) -> bool {
+    w.text.len() > 1 && w.text.byte(0) == mark && !w.low.is_empty()
+}
+
+priv fn take_list(mut d: Draft, mut words: Vec<bladetick.dates.Word>) {
+    for i in 0..words.len() {
+        if has_mark(words[i], '~') {
+            d.list_query = words[i].text[1..words[i].text.len()].clone()
+            cut_words(mut words, bladetick.dates.WordSpan { first: i, count: 1 })
+            return
+        }
+    }
+}
+
+priv fn priority_of(text: str) -> Option<i64> {
+    match std.text.ascii_lower_str(text) {
+        "!high" | "!hi" | "!h" | "!3" => .Some(5),
+        "!medium" | "!med" | "!m" | "!2" => .Some(3),
+        "!low" | "!lo" | "!l" | "!1" => .Some(1),
+        "!none" | "!no" | "!n" | "!0" => .Some(0),
+        _ => .None,
+    }
+}
+
+pub fn priority_label(priority: i64) -> str {
+    match priority {
+        5 => "High",
+        3 => "Medium",
+        1 => "Low",
+        _ => "No priority",
+    }
+}
+
+priv fn take_priority(mut d: Draft, mut words: Vec<bladetick.dates.Word>) {
+    for i in 0..words.len() {
+        if has_mark(words[i], '!') && priority_of(words[i].text) is .Some(value) {
+            d.priority = .Some(value)
+            cut_words(mut words, bladetick.dates.WordSpan { first: i, count: 1 })
+            return
+        }
+    }
+}
+
+priv fn take_tags(mut d: Draft, mut words: Vec<bladetick.dates.Word>) {
+    let kept: Vec<bladetick.dates.Word> = []
+    for w in words {
+        if !has_mark(w, '#') || w.text.byte(1) == '#' {
+            kept.push(w.clone())
+            continue
+        }
+        // "#a#b" is the tag "a", and "#b" stays in the title.
+        let end = (try w.text.find_from("#", 1)).ok() ?? w.text.len()
+        let tag = w.text[1..end].clone()
+        if !d.tags.contains(tag) { d.tags.push(tag) }
+        if end < w.text.len() { kept.push(bladetick.dates.Word.of(w.text[end..w.text.len()].clone())) }
+    }
+    words = move kept
+}
+
+/// "remind [me] 30m [before]" or "reminder 2 hours".
+priv fn take_reminder(mut d: Draft, mut words: Vec<bladetick.dates.Word>) {
+    for i in 0..words.len() {
+        if words[i].low != "remind" && words[i].low != "reminder" { continue }
+        let at = i + 1
+        if at < words.len() && words[at].low == "me" { at += 1 }
+        if at >= words.len() { return }
+        let low = words[at].low.clone()
+        let num = bladetick.dates.dt_parse_digits(low, 0) ?? continue
+        if num.digits > 5 { continue }
+        let unit = low[num.end..low.len()].clone()
+        if unit.is_empty() && at + 1 < words.len() {
+            at += 1
+            unit = words[at].low.clone()
+        }
+        let letter = match unit {
+            "m" | "min" | "mins" | "minute" | "minutes" => "m",
+            "h" | "hr" | "hrs" | "hour" | "hours" => "h",
+            "d" | "day" | "days" => "d",
+            _ => continue,
+        }
+        if at + 1 < words.len() && words[at + 1].low == "before" { at += 1 }
+        let n = num.value
+        d.reminder = if n == 0 { "TRIGGER:PT0S" }
+            else if letter == "d" { "TRIGGER:-P${n}D" }
+            else { "TRIGGER:-PT$n${std.text.ascii_upper_str(letter)}" }
+        d.reminder_label = if n == 0 { "On time" } else { "$n$letter before" }
+        cut_words(mut words, bladetick.dates.WordSpan { first: i, count: at + 1 - i })
+        return
+    }
+}
+
+priv fn take_dates(mut d: Draft, mut words: Vec<bladetick.dates.Word>, now: i64) {
+    let first_day: Option<i64> = .None
+    if bladetick.dates.find_repeat(words, bladetick.dates.day_of(now)) is .Some(repeat) {
+        cut_words(mut words, repeat.span)
+        d.repeat = repeat.rule.clone()
+        d.repeat_label = repeat.label.clone()
+        first_day = .Some(repeat.first_day)
+    }
+    let .Some(hit) = bladetick.dates.find_date(words, now) else {
+        if first_day is .Some(day) { d.due = .Some(day * bladetick.dates.DAY_MIN) }
+        return
+    }
+    cut_words(mut words, hit.span)
+    d.all_day = hit.all_day
+    // A repeat with only a time starts on the first day of the repeat.
+    let move_min = if first_day is .Some(day) && !hit.has_day { (day - bladetick.dates.day_of(hit.start)) * bladetick.dates.DAY_MIN } else { 0 }
+    match hit.end {
+        .Some(end) => { d.start = .Some(hit.start + move_min); d.due = .Some(end + move_min) },
+        .None => d.due = .Some(hit.start + move_min),
+    }
+    // A task with a time and no reminder words reminds at its time.
+    if !d.all_day && d.reminder.is_empty() {
+        d.reminder = "TRIGGER:PT0S"
+        d.reminder_label = "On time"
+    }
+}
+
+// --- Lists ---
+
+priv fn list_key(name: str) -> str {
+    let low = std.text.lower(name)
+    std.text.trim(std.text.replace(std.text.replace(low, "-", " "), "_", " "))
+}
+
+/// True when the letters of `needle` are in `hay` in the same order.
+priv fn in_order(needle: str, hay: str) -> bool {
+    let i: u64 = 0
+    for at in 0..hay.len() {
+        if i < needle.len() && hay.byte(at) == needle.byte(i) { i += 1 }
+    }
+    i == needle.len()
+}
+
+/// Find the open list that the text after `~` names: the exact name, then the start of a name, then a
+/// part of a name, then its letters in order. `inbox` always means the Inbox.
+pub fn resolve_list(query: str, lists: Vec<bladetick.store.TickList>) -> Option<bladetick.store.TickList> {
+    let q = list_key(query)
+    if q.is_empty() { return .None }
+    if q == "inbox" { return .Some(bladetick.store.inbox()) }
+    let letters = std.text.replace(q, " ", "")
+    // The best match so far, and how good it is: 1 is the best.
+    let best: u64 = 5
+    let found: u64 = 0
+    for i in 0..lists.len() {
+        if lists[i].closed { continue }
+        let key = list_key(lists[i].name)
+        let rank: u64 = if key == q { 1 }
+            else if best > 2 && key.starts_with(q) { 2 }
+            else if best > 3 && key.contains(q) { 3 }
+            else if best > 4 && in_order(letters, std.text.replace(key, " ", "")) { 4 }
+            else { 5 }
+        if rank < best { best = rank; found = i }
+        if best == 1 { break }
+    }
+    if best == 5 { .None } else { .Some(lists[found].clone()) }
+}
+
+// --- The TickTick body ---
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewItem {
+    pub id: str
+    pub title: str
+    pub status: i64 = 0
+    pub sort_order: u64
+}
+
+/// The body for `POST /open/v1/task`, with the fields that tinytick sends.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewTask {
+    pub title: str
+    @std.Json(omit_empty)
+    pub project_id: str = ""
+    pub is_all_day: bool
+    pub due_date: str
+    pub start_date: str
+    @std.Json(omit_empty)
+    pub time_zone: str = ""
+    @std.Json(omit_empty)
+    pub repeat_flag: str = ""
+    @std.Json(omit_empty)
+    pub reminders: Vec<str> = []
+    @std.Json(omit_empty)
+    pub priority: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub tags: Vec<str> = []
+    @std.Json(omit_empty)
+    pub kind: str = ""
+    @std.Json(omit_empty)
+    pub items: Vec<NewItem> = []
+}
+
+/// Build the body. A draft without a date is due on `today`. `item_ids` has one ID per checklist item.
+/// TickTick puts a task without a project ID into the Inbox.
+pub fn draft_to_task(d: Draft, list_id: str, today: i64, offset_min: i64, item_ids: Vec<str>) -> NewTask {
+    let due = bladetick.dates.format_ticktick(d.due ?? today * bladetick.dates.DAY_MIN, offset_min)
+    let items: Vec<NewItem> = []
+    for i in 0..d.items.len() {
+        items.push(NewItem { id: item_ids[i].clone(), title: d.items[i].clone(), sort_order: i })
+    }
+    NewTask {
+        title: d.title.clone(),
+        project_id: if list_id == bladetick.store.INBOX_ID { "" } else { list_id.clone() },
+        is_all_day: d.all_day,
+        due_date: due.clone(),
+        start_date: match d.start { .Some(start) => bladetick.dates.format_ticktick(start, offset_min), .None => due },
+        time_zone: bladetick.dates.zone_name(offset_min),
+        repeat_flag: d.repeat.clone(),
+        reminders: if d.reminder.is_empty() { [] } else { [d.reminder.clone()] },
+        priority: d.priority,
+        tags: d.tags.clone(),
+        kind: if items.is_empty() { "" } else { "CHECKLIST" },
+        items,
+    }
+}
+
+// --- Suggestions for the token at the end of the line ---
+
+pub enum Token {
+    None
+    /// `at` is where the token starts in the line. `query` is the text after its mark, in lower case.
+    List { at: u64, query: str }
+    Tag { at: u64, query: str }
+}
+
+/// The `~list` or `#tag` that the user is typing at the end of the line.
+pub fn trailing_token(text: str) -> Token {
+    let at = std.text.rskip_bytes(text, text.len(), |b| !std.text.is_ascii_space(b))
+    if at == text.len() || (text.byte(at) != '~' && text.byte(at) != '#') { return .None }
+    let query = std.text.lower(text[(at + 1)..text.len()])
+    if query.contains("~") || query.contains("#") || query.contains("\"") { return .None }
+    if text.byte(at) == '~' { .List { at, query } } else { .Tag { at, query } }
+}
+
+/// How to write a list in the line.
+pub fn list_token(name: str) -> str {
+    let plain = !name.contains(" ") && !name.contains("\\") && !name.contains("\t")
+    if plain { "~$name" } else { "~\"$name\"" }
+}

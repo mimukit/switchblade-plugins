@@ -1,0 +1,628 @@
+/// Finds a date, a time, a range or a repeat in the words of one line.
+///
+/// Adapted from Switchblade, commit 6a0637e: `src/calendar/calendar_create.blood`. Copyright (c) 2026
+/// Anomaly, MIT License. The full notice is in the `LICENSE` file of this folder.
+///
+/// The word scan, the clock, range and calendar date readers come from there. Different here: the first
+/// expression in the line wins and its date and time must be side by side, a bare hour can follow a day
+/// or `at`, a range can pass midnight, and text that is not a valid date stays in the title.
+namespace bladetick.dates
+
+/// One word of the input.
+@derive(Eq)
+pub struct Word {
+    /// The text for the title.
+    pub text: str
+    /// The text to match: lower case, without the punctuation around it. It is "" for quoted or
+    /// escaped text, so that text never matches.
+    pub low: str
+}
+
+/// Where a match is in the words.
+@derive(Eq, Copy)
+pub struct WordSpan {
+    pub first: u64
+    pub count: u64
+}
+
+@derive(Eq)
+pub struct DateHit {
+    /// Local minutes. An all-day value is the start of its day.
+    pub start: i64
+    /// The end of a range.
+    pub end: Option<i64> = .None
+    pub all_day: bool
+    /// False when only a time is given.
+    pub has_day: bool
+    pub span: WordSpan
+}
+
+@derive(Eq)
+pub struct RepeatHit {
+    /// The value of `repeatFlag` in TickTick.
+    pub rule: str
+    pub label: str
+    /// The first day of the repeat when the line gives no date.
+    pub first_day: i64
+    pub span: WordSpan
+}
+
+pub fn Word.of(text: str) -> Word {
+    Word { text: text.clone(), low: match_text(text) }
+}
+
+priv fn match_text(text: str) -> str {
+    let start: u64 = if text.starts_with("(") { 1 } else { 0 }
+    let end = text.len()
+    while end > start && is_closing(text.byte(end - 1)) { end -= 1 }
+    let low = std.text.ascii_lower_str(text[start..end].clone())
+    if low.ends_with(".") && cal_meridiem_suffix(low) is .None { std.text.trim_bytes(low, |b| b == '.') } else { low }
+}
+
+priv fn is_closing(b: u8) -> bool {
+    b == ',' || b == ';' || b == '!' || b == '?' || b == ')'
+}
+
+// --- Clocks and ranges ---
+
+priv fn cal_meridiem_word(w: str) -> Option<str> {
+    if w == "am" || w == "a.m." { .Some("am") }
+    else if w == "pm" || w == "p.m." { .Some("pm") }
+    else { .None }
+}
+
+priv fn cal_meridiem_suffix(w: str) -> Option<str> {
+    if w.ends_with("am") || w.ends_with("a.m.") { .Some("am") }
+    else if w.ends_with("pm") || w.ends_with("p.m.") { .Some("pm") }
+    else { .None }
+}
+
+priv fn cal_norm_meridiem(w: str) -> str {
+    if w.ends_with("a.m.") { "${w[0..(w.len() - 4)]}am" }
+    else if w.ends_with("p.m.") { "${w[0..(w.len() - 4)]}pm" }
+    else { w.clone() }
+}
+
+/// A time of day. `bare` is true when the text gives neither am nor pm, so "9" can mean 21:00.
+@derive(Eq, Copy)
+priv struct Clock {
+    minutes: i64
+    bare: bool
+}
+
+/// One whole lowercase word as a clock: "1pm", "1:30p.m.", "14:00", "noon", "midnight".
+priv fn cal_clock_word(w: str) -> Option<Clock> {
+    if w == "noon" { return .Some(Clock { minutes: 720, bare: false }) }
+    if w == "midnight" { return .Some(Clock { minutes: 0, bare: false }) }
+    if w.is_empty() || !std.text.is_ascii_digit(w.byte(0)) { return .None }
+    let norm = cal_norm_meridiem(w)
+    let c = dt_parse_clock(norm) ?? return .None
+    .Some(Clock { minutes: c.minutes, bare: !c.meridiem })
+}
+
+/// "9" or "15" as an hour.
+priv fn bare_hour(w: str) -> Option<Clock> {
+    let num = dt_whole_number(w) ?? return .None
+    if num.digits > 2 || num.value > 23 { return .None }
+    .Some(Clock { minutes: num.value * 60, bare: true })
+}
+
+/// A clock at word `idx` and its word count: one word ("1pm", "14:00") or a number and a separate
+/// am/pm word ("1 pm", "1:30 P.M."). A bare hour counts only with `allow_hour`.
+priv fn cal_clock_at(words: Vec<Word>, idx: u64, allow_hour: bool) -> Option<(Clock, u64)> {
+    if idx >= words.len() { return .None }
+    if idx + 1 < words.len() && cal_meridiem_word(words[idx + 1].low) is .Some(mer) {
+        if cal_clock_word("${words[idx].low}$mer") is .Some(c) { return .Some((c, 2)) }
+    }
+    if cal_clock_word(words[idx].low) is .Some(c) { return .Some((c, 1)) }
+    if !allow_hour || (idx + 1 < words.len() && is_unit(words[idx + 1].low)) { return .None }
+    let c = bare_hour(words[idx].low) ?? return .None
+    .Some((c, 1))
+}
+
+/// A time expression: `dur` is 0 without a range.
+@derive(Eq, Copy)
+priv struct TimeHit {
+    start: Clock
+    dur: i64
+    count: u64
+}
+
+/// Give a range start without am or pm the half of the day that its end has ("1" before "2pm"), or the
+/// other half when that would run backwards ("11-1pm" starts at 11 AM). An end before the start is in
+/// the next half when it has no am or pm ("11 to 1"), or on the next day.
+priv fn cal_range_hit(start: Clock, end: Clock, count: u64) -> TimeHit {
+    let first = start
+    if start.bare && !end.bare && start.minutes >= 60 && start.minutes < 780 {
+        let hour_min = start.minutes % 720
+        let same = if end.minutes >= 720 { hour_min + 720 } else { hour_min }
+        first = Clock { minutes: if same < end.minutes { same } else { (same + 720) % DAY_MIN }, bare: false }
+    }
+    let dur = end.minutes - first.minutes
+    if dur <= 0 && end.bare && dur + 720 > 0 { dur += 720 }
+    if dur <= 0 { dur += DAY_MIN }
+    TimeHit { start: first, dur, count }
+}
+
+/// A hyphen or en-dash range in one word ("14:00-15:30", "1pm–2pm", "1-2pm").
+priv fn cal_range_word(w: str, allow_hour: bool, count: u64) -> Option<TimeHit> {
+    if w.len() < 3 || !std.text.is_ascii_digit(w.byte(0)) { return .None }
+    let (dash, sep_len): (u64, u64) = match (try w.find("-")).ok() {
+        .Some(i) => (i, 1),
+        .None => ((try w.find("–")).ok() ?? return .None, 3),
+    }
+    let left = w[0..dash].clone()
+    let right = w[(dash + sep_len)..w.len()].clone()
+    // Bare hours on both sides ("2-4") need a day or a lead-in word before them.
+    let end = cal_clock_word(right) ?? if allow_hour { bare_hour(right) ?? return .None } else { return .None }
+    let start = cal_clock_word(left) ?? bare_hour(left) ?? return .None
+    .Some(cal_range_hit(start, end, count))
+}
+
+priv fn cal_is_range_sep(w: str) -> bool {
+    w == "to" || w == "-" || w == "–" || w == "until" || w == "till"
+}
+
+/// The time expression at word `idx`: a clock, a one-word range, or "<clock> to <clock>".
+priv fn cal_time_at(words: Vec<Word>, idx: u64, allow_hour: bool) -> Option<TimeHit> {
+    if idx >= words.len() { return .None }
+    let w = words[idx].low.clone()
+    if w.is_empty() { return .None }
+    let digit = std.text.is_ascii_digit(w.byte(0))
+    if !digit && w != "noon" && w != "midnight" { return .None }
+    // A short number is a time only with a word around it. Most numbers end here, which keeps a long line cheap.
+    if w.len() <= 2 && !allow_hour {
+        let next: str = if idx + 1 < words.len() { words[idx + 1].low.clone() } else { "" }
+        if !cal_is_range_sep(next) && cal_meridiem_word(next) is .None { return .None }
+    }
+    if idx + 1 < words.len() && cal_meridiem_word(words[idx + 1].low) is .Some(mer) {
+        if cal_range_word("$w$mer", allow_hour, 2) is .Some(hit) { return .Some(hit) }
+    }
+    if cal_range_word(w, allow_hour, 1) is .Some(hit) { return .Some(hit) }
+    // "2 to 4pm": a bare hour is a start when the end says am or pm.
+    if idx + 2 < words.len() && cal_is_range_sep(words[idx + 1].low) && bare_hour(w) is .Some(start) {
+        if cal_clock_at(words, idx + 2, allow_hour) is .Some((end, n)) {
+            if allow_hour || !end.bare { return .Some(cal_range_hit(start, end, 2 + n)) }
+        }
+    }
+    let (start, n) = cal_clock_at(words, idx, allow_hour) ?? return .None
+    if idx + n + 1 < words.len() && cal_is_range_sep(words[idx + n].low) {
+        if cal_clock_at(words, idx + n + 1, allow_hour) is .Some((end, n2)) {
+            return .Some(cal_range_hit(start, end, n + 1 + n2))
+        }
+    }
+    .Some(TimeHit { start, dur: 0, count: n })
+}
+
+/// The time at word `idx`, with an optional "at" or "from" before it. That word, or a day before the
+/// time (`after_day`), lets a bare hour count.
+priv fn time_with_lead(words: Vec<Word>, idx: u64, after_day: bool) -> Option<TimeHit> {
+    if idx >= words.len() { return .None }
+    if words[idx].low == "at" || words[idx].low == "from" {
+        let hit = cal_time_at(words, idx + 1, true) ?? return .None
+        return .Some(TimeHit { start: hit.start, dur: hit.dur, count: hit.count + 1 })
+    }
+    cal_time_at(words, idx, after_day)
+}
+
+// --- Days ---
+
+/// What a day expression says beyond its date.
+@derive(Eq, Copy)
+priv enum DayKind {
+    /// A calendar date.
+    Date
+    /// A word after which a bare hour is a time: "tomorrow 9".
+    Named
+    Today
+    Tonight
+    /// A weekday without "next". It can be today when its time is still to come.
+    Weekday
+}
+
+@derive(Eq, Copy)
+priv struct DayHit {
+    z: i64
+    /// The last day of a range such as "oct 12-14". It equals `z` without one.
+    end_z: i64
+    count: u64
+    kind: DayKind
+}
+
+priv fn DayHit.at(z: i64, count: u64, kind: DayKind) -> DayHit {
+    DayHit { z, end_z: z, count, kind }
+}
+
+/// A date without a year is the next one from `today`. Eight years cover the leap-day gap across a
+/// non-leap century. An explicit year always means the stated day.
+priv fn cal_absolute_date(m: u64, d: u64, year: Option<i64>, today: i64) -> Option<i64> {
+    if year is .Some(y) {
+        return if dt_valid_date(y, m, d) { .Some(days_from_civil(y, m, d)) } else { .None }
+    }
+    let (cy, _, _) = civil_from_days(today)
+    for k: i64 in 0..9 {
+        if dt_valid_date(cy + k, m, d) && days_from_civil(cy + k, m, d) >= today {
+            return .Some(days_from_civil(cy + k, m, d))
+        }
+    }
+    .None
+}
+
+/// "2026-10-12", "10/12/2026", or "10/12" when `short` allows it. The month comes first, as in
+/// tinytick, unless the first number cannot be a month.
+priv fn cal_numeric_date(w: str, today: i64, short: bool) -> Option<i64> {
+    if dt_parse_iso_date(w) is .Some(z) { return .Some(z) }
+    let parts = w.split("/")
+    if parts.len() != 3 && !(short && parts.len() == 2) { return .None }
+    let a = dt_whole_number(parts[0]) ?? return .None
+    let b = dt_whole_number(parts[1]) ?? return .None
+    if a.digits > 2 || b.digits > 2 { return .None }
+    let year: Option<i64> = .None
+    if parts.len() == 3 {
+        let y = dt_whole_number(parts[2]) ?? return .None
+        if y.digits != 4 { return .None }
+        year = .Some(y.value)
+    }
+    let (m, d) = if a.value > 12 { (b.value, a.value) } else { (a.value, b.value) }
+    cal_absolute_date(m.to_u64(), d.to_u64(), year, today)
+}
+
+/// A calendar date at word `idx`: digits, or a month name and a day in either order, with an optional
+/// year. A month name alone is not a date.
+priv fn cal_calendar_date_at(words: Vec<Word>, idx: u64, today: i64) -> Option<DayHit> {
+    if idx >= words.len() || words[idx].low.is_empty() { return .None }
+    let w = words[idx].low.clone()
+    let digit = std.text.is_ascii_digit(w.byte(0))
+    if digit && w.len() > 2 {
+        let short = idx > 0 && is_lead(words[idx - 1].low)
+        if cal_numeric_date(w, today, short) is .Some(z) { return .Some(DayHit.at(z, 1, .Date)) }
+    }
+    if idx + 1 >= words.len() { return .None }
+    let day: u64 = 0
+    let last_day: u64 = 0
+    let month: u64 = 0
+    let count: u64 = 2
+    if digit {
+        day = dt_parse_ordinal_day(w) ?? return .None
+        let month_at = if words[idx + 1].low == "of" { idx + 2 } else { idx + 1 }
+        if month_at >= words.len() { return .None }
+        month = dt_month_from_name(words[month_at].low) ?? return .None
+        count = month_at + 1 - idx
+    } else {
+        month = dt_month_from_name(w) ?? return .None
+        let days = words[idx + 1].low.split("-")
+        day = dt_parse_ordinal_day(days[0]) ?? return .None
+        if days.len() == 2 {
+            last_day = dt_parse_ordinal_day(days[1]) ?? return .None
+            if last_day <= day { return .None }
+        } else if days.len() > 2 {
+            return .None
+        }
+    }
+    let year: Option<i64> = .None
+    if idx + count < words.len() && dt_whole_number(words[idx + count].low) is .Some(y) && y.digits == 4 {
+        year = .Some(y.value)
+        count += 1
+    }
+    let z = cal_absolute_date(month, day, year, today) ?? return .None
+    let hit = DayHit.at(z, count, .Date)
+    if last_day > 0 {
+        let (y, _, _) = civil_from_days(z)
+        if !dt_valid_date(y, month, last_day) { return .None }
+        hit.end_z = days_from_civil(y, month, last_day)
+    }
+    .Some(hit)
+}
+
+/// The day of `wd` in the week after this one. A week starts on Monday.
+priv fn next_week_day(today: i64, wd: u64) -> i64 {
+    let from_monday = (weekday_index(today) + 6) % 7
+    today - from_monday.to_i64() + 7 + ((wd + 6) % 7).to_i64()
+}
+
+/// The day expression at word `idx`: today, tomorrow, a weekday, `next week`, or a calendar date with
+/// an optional weekday before it.
+priv fn cal_date_at(words: Vec<Word>, idx: u64, today: i64) -> Option<DayHit> {
+    if idx >= words.len() { return .None }
+    let w = words[idx].low.clone()
+    match w {
+        "" => return .None,
+        "today" => return .Some(DayHit.at(today, 1, .Today)),
+        "tonight" => return .Some(DayHit.at(today, 1, .Tonight)),
+        "tomorrow" | "tmr" | "tmrw" => return .Some(DayHit.at(today + 1, 1, .Named)),
+        "yesterday" => return .Some(DayHit.at(today - 1, 1, .Named)),
+        "next" | "this" => {
+            if idx + 1 >= words.len() { return .None }
+            let unit = words[idx + 1].low.clone()
+            if dt_weekday_from_name(unit) is .Some(wd) {
+                if w == "next" { return .Some(DayHit.at(next_week_day(today, wd), 2, .Named)) }
+                return .Some(DayHit.at(coming_weekday(today, wd), 2, .Weekday))
+            }
+            if w == "this" { return if is_day_part(unit) { .Some(DayHit.at(today, 2, .Date)) } else { .None } }
+            let z = match unit {
+                "week" => today + 7,
+                "month" => dt_add_months(today, 1),
+                "year" => dt_add_months(today, 12),
+                _ => return .None,
+            }
+            return .Some(DayHit.at(z, 2, .Date))
+        },
+        _ => (),
+    }
+    if dt_weekday_from_name(w) is .Some(wd) {
+        // "last fri" is in the past, so it stays in the title.
+        if idx > 0 && words[idx - 1].low == "last" { return .None }
+        if cal_calendar_date_at(words, idx + 1, today) is .Some(hit) {
+            return .Some(DayHit { z: hit.z, end_z: hit.end_z, count: hit.count + 1, kind: .Date })
+        }
+        return .Some(DayHit.at(coming_weekday(today, wd), 1, .Weekday))
+    }
+    cal_calendar_date_at(words, idx, today)
+}
+
+/// The next day after `today` that is the weekday `wd`.
+priv fn coming_weekday(today: i64, wd: u64) -> i64 {
+    let delta = (wd + 7 - weekday_index(today)) % 7
+    today + (if delta == 0 { 7 } else { delta.to_i64() })
+}
+
+@derive(Eq, Copy)
+priv enum Unit {
+    Minute
+    Hour
+    Day
+    Week
+    Month
+    Year
+}
+
+priv fn unit_of(word: str) -> Option<Unit> {
+    match word {
+        "m" | "min" | "mins" | "minute" | "minutes" => .Some(.Minute),
+        "h" | "hr" | "hrs" | "hour" | "hours" => .Some(.Hour),
+        "d" | "day" | "days" => .Some(.Day),
+        "w" | "wk" | "wks" | "week" | "weeks" => .Some(.Week),
+        "mo" | "month" | "months" => .Some(.Month),
+        "y" | "yr" | "yrs" | "year" | "years" => .Some(.Year),
+        _ => .None,
+    }
+}
+
+priv fn is_unit(word: str) -> bool { unit_of(word) is .Some(_) }
+
+/// "in 3 days", "in 2 hours" or "in a week" at word `idx`. Hours and minutes give a time.
+priv fn shift_at(words: Vec<Word>, idx: u64, now: i64) -> Option<DateHit> {
+    if words[idx].low != "in" && words[idx].low != "within" { return .None }
+    if idx + 2 >= words.len() { return .None }
+    let unit = unit_of(words[idx + 2].low) ?? return .None
+    let n: i64 = 1
+    if words[idx + 1].low != "a" && words[idx + 1].low != "an" {
+        let num = dt_whole_number(words[idx + 1].low) ?? return .None
+        if num.digits > 4 { return .None }
+        n = num.value
+    }
+    let today = day_of(now)
+    let day = match unit {
+        .Minute => return .Some(DateHit { start: now + n, all_day: false, has_day: true, span: WordSpan { first: idx, count: 3 } }),
+        .Hour => return .Some(DateHit { start: now + n * 60, all_day: false, has_day: true, span: WordSpan { first: idx, count: 3 } }),
+        .Day => today + n,
+        .Week => today + n * 7,
+        .Month => dt_add_months(today, n),
+        .Year => if n > 1000 { return .None } else { dt_add_months(today, n * 12) },
+    }
+    .Some(DateHit { start: day * DAY_MIN, all_day: true, has_day: true, span: WordSpan { first: idx, count: 3 } })
+}
+
+// --- The whole expression ---
+
+/// Words that lead into a date and leave the title with it: "pay rent on fri".
+priv fn is_lead(w: str) -> bool {
+    w == "on" || w == "by" || w == "due" || w == "at"
+}
+
+/// TickTick has no part of a day, so "tomorrow morning" is all day.
+priv fn is_day_part(w: str) -> bool {
+    w == "morning" || w == "afternoon" || w == "evening" || w == "night"
+}
+
+/// Put a time on a day.
+priv fn day_with_time(day: DayHit, time: TimeHit, now: i64) -> i64 {
+    let today = day_of(now)
+    let clock = time.start
+    let start = day.z * DAY_MIN + clock.minutes
+    match day.kind {
+        .Tonight => if clock.bare && clock.minutes < 720 { start + 720 } else { start },
+        // "today 9" in the afternoon means 21:00.
+        .Today => if clock.bare && clock.minutes < 720 && start <= now && start + 720 > now { start + 720 } else { start },
+        .Weekday => if day.z == today + 7 && today * DAY_MIN + clock.minutes > now { start - 7 * DAY_MIN } else { start },
+        .Date | .Named => start,
+    }
+}
+
+/// The next time of day that is after `now`. An hour without am or pm can be in either half, so "at 9"
+/// typed at 16:00 is 21:00 today.
+priv fn next_time(clock: Clock, now: i64) -> i64 {
+    let start = day_of(now) * DAY_MIN + clock.minutes
+    if start > now { return start }
+    if clock.bare && clock.minutes >= 60 && clock.minutes < 720 && start + 720 > now { return start + 720 }
+    start + DAY_MIN
+}
+
+/// The date expression that starts at word `idx`.
+priv fn date_at(words: Vec<Word>, idx: u64, now: i64) -> Option<DateHit> {
+    let today = day_of(now)
+    let day: Option<DayHit> = cal_date_at(words, idx, today)
+    if day is .None && shift_at(words, idx, now) is .Some(hit) {
+        if !hit.all_day { return .Some(hit) }
+        day = .Some(DayHit.at(day_of(hit.start), 3, .Date))
+    }
+    if day is .Some(d) {
+        let next = idx + d.count
+        let takes_hour = d.kind != .Date
+        if time_with_lead(words, next, takes_hour) is .Some(t) {
+            let start = day_with_time(d, t, now)
+            let end: Option<i64> = if t.dur > 0 { .Some(start + t.dur) } else { .None }
+            return .Some(DateHit { start, end, all_day: false, has_day: true, span: WordSpan { first: idx, count: d.count + t.count } })
+        }
+        let last = d.end_z
+        let count = d.count
+        if next < words.len() && is_day_part(words[next].low) {
+            count += 1
+        } else if next + 1 < words.len() && cal_is_range_sep(words[next].low) && cal_date_at(words, next + 1, today) is .Some(d2) {
+            // In "mon to wed" the second weekday is the one after the first.
+            let z = if d2.kind == .Weekday && d2.z <= d.z { d2.z + 7 } else { d2.z }
+            if z > d.z { last = z; count += 1 + d2.count }
+        }
+        let end: Option<i64> = if last > d.z { .Some(last * DAY_MIN) } else { .None }
+        return .Some(DateHit { start: d.z * DAY_MIN, end, all_day: true, has_day: true, span: WordSpan { first: idx, count } })
+    }
+    let t = time_with_lead(words, idx, false) ?? return .None
+    let next = idx + t.count
+    let day_at = if next < words.len() && words[next].low == "on" { next + 1 } else { next }
+    let start = next_time(t.start, now)
+    let count = t.count
+    let has_day = false
+    if cal_date_at(words, day_at, today) is .Some(d) {
+        start = day_with_time(d, t, now)
+        count = day_at + d.count - idx
+        has_day = true
+    }
+    let end: Option<i64> = if t.dur > 0 { .Some(start + t.dur) } else { .None }
+    .Some(DateHit { start, end, all_day: false, has_day, span: WordSpan { first: idx, count } })
+}
+
+/// The first date expression in the line. Its span includes the words that only lead into it: "by", or
+/// "due on".
+pub fn find_date(words: Vec<Word>, now: i64) -> Option<DateHit> {
+    for i in 0..words.len() {
+        let hit = date_at(words, i, now) ?? continue
+        let first = i
+        if first > 0 && is_lead(words[first - 1].low) {
+            first -= 1
+            if first > 0 && words[first].low != "due" && words[first - 1].low == "due" { first -= 1 }
+        }
+        hit.span = WordSpan { first, count: hit.span.count + i - first }
+        return .Some(hit)
+    }
+    .None
+}
+
+// --- Repeats ---
+
+priv const DAY_CODES: [str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"]
+priv const DAY_LABELS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+priv fn repeat_hit(rule: str, label: str, first_day: i64, count: u64) -> RepeatHit {
+    RepeatHit { rule: "RRULE:FREQ=$rule", label: label.clone(), first_day, span: WordSpan { first: 0, count } }
+}
+
+priv fn weekly_on(days: Vec<u64>, label: str, today: i64, count: u64) -> RepeatHit {
+    let codes: Vec<str> = []
+    for d in days { codes.push(DAY_CODES[d].clone()) }
+    let first = today
+    while !days.contains(weekday_index(first)) { first += 1 }
+    repeat_hit("WEEKLY;INTERVAL=1;BYDAY=${std.text.join(codes, ",")}", label, first, count)
+}
+
+/// The weekdays that one word names, such as "mon" or "mon,thu". It is empty when a part is no weekday.
+priv fn weekdays_in(low: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if low.is_empty() || low.len() > 80 { return out }
+    for part in std.text.replace(low, "&", ",").split(",") {
+        out.push(dt_weekday_from_name(part) ?? return [])
+    }
+    out
+}
+
+/// "every <weekday> [and|&|, <weekday> ...]" at `idx`, which is the word "every".
+priv fn every_weekdays(words: Vec<Word>, idx: u64, today: i64) -> Option<RepeatHit> {
+    let days: Vec<u64> = []
+    let at = idx + 1
+    let end = at
+    while at < words.len() {
+        let named = weekdays_in(words[at].low)
+        if named.is_empty() { break }
+        for d in named { if !days.contains(d) { days.push(d) } }
+        end = at + 1
+        let joined = end < words.len() && (words[end].low == "and" || words[end].low == "&")
+        if !joined && !words[at].text.ends_with(",") { break }
+        at = if joined { end + 1 } else { end }
+    }
+    if days.is_empty() { return .None }
+    let labels: Vec<str> = []
+    for d in days { labels.push(DAY_LABELS[d].clone()) }
+    .Some(weekly_on(days, "Every ${std.text.join(labels, ", ")}", today, end - idx))
+}
+
+/// "monthly [on [the] 15th]". `count` is the number of words before "on".
+priv fn monthly(words: Vec<Word>, idx: u64, count: u64, today: i64) -> RepeatHit {
+    let at = idx + count
+    if at < words.len() && words[at].low == "on" {
+        at += 1
+        if at < words.len() && words[at].low == "the" { at += 1 }
+        if at < words.len() && dt_parse_ordinal_day(words[at].low) is .Some(day) {
+            return repeat_hit("MONTHLY;INTERVAL=1;BYMONTHDAY=$day", "Monthly on day $day", next_month_day(today, day), at + 1 - idx)
+        }
+    }
+    repeat_hit("MONTHLY;INTERVAL=1", "Monthly", today, count)
+}
+
+/// The next day from `today` that is day `day` of its month. A short month is skipped.
+priv fn next_month_day(today: i64, day: u64) -> i64 {
+    let (y, m, _) = civil_from_days(today)
+    for k: u64 in 0..4 {
+        let month = (m - 1 + k) % 12 + 1
+        let year = y + ((m - 1 + k) / 12).to_i64()
+        if dt_valid_date(year, month, day) && days_from_civil(year, month, day) >= today {
+            return days_from_civil(year, month, day)
+        }
+    }
+    today
+}
+
+/// The repeat that starts at word `idx`.
+priv fn repeat_at(words: Vec<Word>, idx: u64, today: i64) -> Option<RepeatHit> {
+    match words[idx].low {
+        "daily" | "everyday" => return .Some(repeat_hit("DAILY;INTERVAL=1", "Daily", today, 1)),
+        "weekdays" => return .Some(weekly_on([1, 2, 3, 4, 5], "Weekdays", today, 1)),
+        "weekly" => return .Some(repeat_hit("WEEKLY;INTERVAL=1", "Weekly", today, 1)),
+        "monthly" => return .Some(monthly(words, idx, 1, today)),
+        "yearly" | "annually" => return .Some(repeat_hit("YEARLY;INTERVAL=1", "Yearly", today, 1)),
+        "every" => (),
+        _ => return .None,
+    }
+    if idx + 1 >= words.len() { return .None }
+    match words[idx + 1].low {
+        "day" => return .Some(repeat_hit("DAILY;INTERVAL=1", "Daily", today, 2)),
+        "weekday" | "weekdays" => return .Some(weekly_on([1, 2, 3, 4, 5], "Weekdays", today, 2)),
+        "weekend" | "weekends" => return .Some(weekly_on([6, 0], "Weekends", today, 2)),
+        "week" => return .Some(repeat_hit("WEEKLY;INTERVAL=1", "Weekly", today, 2)),
+        "month" => return .Some(monthly(words, idx, 2, today)),
+        "year" => return .Some(repeat_hit("YEARLY;INTERVAL=1", "Yearly", today, 2)),
+        _ => (),
+    }
+    if every_weekdays(words, idx, today) is .Some(hit) { return .Some(hit) }
+    if idx + 2 >= words.len() { return .None }
+    let num = dt_whole_number(words[idx + 1].low) ?? return .None
+    if num.digits > 3 || num.value < 1 { return .None }
+    let n = num.value
+    let (freq, name): (str, str) = match words[idx + 2].low {
+        "day" | "days" => ("DAILY", "day"),
+        "week" | "weeks" => ("WEEKLY", "week"),
+        "month" | "months" => ("MONTHLY", "month"),
+        "year" | "years" => ("YEARLY", "year"),
+        _ => return .None,
+    }
+    let label = if n == 1 { "Every $name" } else { "Every $n ${name}s" }
+    .Some(repeat_hit("$freq;INTERVAL=$n", label, today, 3))
+}
+
+/// The first repeat in the line.
+pub fn find_repeat(words: Vec<Word>, today: i64) -> Option<RepeatHit> {
+    for i in 0..words.len() {
+        let hit = repeat_at(words, i, today) ?? continue
+        hit.span = WordSpan { first: i, count: hit.span.count }
+        return .Some(hit)
+    }
+    .None
+}

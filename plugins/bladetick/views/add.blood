@@ -1,0 +1,388 @@
+/// The Add Task screen: the search text is the task, with a preview and list and tag suggestions.
+namespace bladetick
+
+pub const PREVIEW_ROW: str = "preview"
+priv const TAGS_PATH: str = "/open/v1/tag"
+priv const TASK_PATH: str = "/open/v1/task"
+/// The limits of a line that can be read in one event. A word costs up to 4,000 fuel and a byte up to
+/// 300. 2,000 characters of normal text have about 350 words.
+priv const MAX_LINE_BYTES: u64 = 8_000
+priv const MAX_LINE_WORDS: u64 = 700
+priv const TOO_LONG: str = "The text is too long for one task"
+priv const MAX_SUGGESTIONS: u64 = 8
+priv const MAYBE_ADDED: str = "The task may have been added. Look in TickTick before you add it again."
+
+/// A row that completes the `~list` or `#tag` at the end of the line.
+pub struct Suggestion {
+    pub id: str
+    pub title: str
+    /// The whole line with the token complete.
+    pub line: str
+}
+
+@derive(Eq)
+pub struct ReadFrom {
+    pub line: str
+    pub now: i64
+    pub keep_dates: bool
+}
+
+pub struct AddScreen {
+    /// The text after the command in the root search. It is the line while the search box is empty.
+    pub argument: str = ""
+    /// Date words stay in the title of this task.
+    pub keep_dates: bool = false
+    /// The title of the task that this line has already added, or "". The next add waits for a new line.
+    pub added_title: str = ""
+    pub error: str = ""
+
+    // `refresh_add` works out the rest from the line, the clock and the lists.
+    pub draft: bladetick.parse.Draft = bladetick.parse.Draft {}
+    /// What `draft` was read from. A long line takes much of the fuel of an event, so it is read once.
+    pub read_from: Option<ReadFrom> = .None
+    pub list: Option<bladetick.store.TickList> = .None
+    pub suggestions: Vec<Suggestion> = []
+    pub today: i64 = 0
+    pub too_long: bool = false
+}
+
+priv fn add_line(s: State) -> str {
+    if s.query.is_empty() { s.add.argument.clone() } else { s.query.clone() }
+}
+
+/// Show the cached lists and tags, and get new ones when they are old.
+pub fn open_add(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
+    s.lists = bladetick.store.load_lists()
+    update_lists(mut s)
+    refresh_add(mut s)
+}
+
+/// Get the lists and tags when the cache is old.
+pub fn update_lists(mut s: State) needs { plugin.Http, std.sys.Clock } {
+    if s.lists.is_old(clock_ms()) { load_lists(mut s) }
+}
+
+priv fn clock_ms() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000)
+}
+
+/// Work out the draft, its list and the suggestions. It runs after each event on this screen.
+pub fn refresh_add(mut s: State) needs { std.sys.Clock } {
+    let now = bladetick.dates.local_minute(clock_ms(), s.account.offset_min ?? 0)
+    let line = add_line(s)
+    s.add.today = bladetick.dates.day_of(now)
+    s.add.suggestions = []
+    s.add.too_long = is_too_long(line)
+    if s.add.too_long {
+        s.add.draft = bladetick.parse.Draft {}
+        s.add.read_from = .None
+        s.add.list = .None
+        return
+    }
+    s.add.suggestions = suggestions_for(line, s.lists)
+    // A selected suggestion previews the line that it completes.
+    let row_line = line.clone()
+    let known = false
+    for row in s.add.suggestions {
+        if row.id == s.selected { row_line = row.line.clone(); known = true }
+    }
+    if !known { s.selected = PREVIEW_ROW }
+    let from: Option<ReadFrom> = .Some(ReadFrom { line: row_line.clone(), now, keep_dates: s.add.keep_dates })
+    if s.add.read_from != from {
+        s.add.draft = bladetick.parse.parse_quick_add(row_line, now, s.add.keep_dates)
+        s.add.read_from = from
+    }
+    s.add.list = bladetick.parse.resolve_list(s.add.draft.list_query, s.lists.lists)
+}
+
+priv fn suggestions_for(line: str, cache: bladetick.store.ListCache) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    match bladetick.parse.trailing_token(line) {
+        .None => (),
+        .List { at, query } => {
+            let lists: Vec<bladetick.store.TickList> = [bladetick.store.inbox()]
+            for list in cache.lists { lists.push(list.clone()) }
+            for list in lists {
+                if out.len() == MAX_SUGGESTIONS { break }
+                if list.closed || !std.text.lower(list.name).contains(query) || list.name.contains("\"") { continue }
+                let token = bladetick.parse.list_token(list.name)
+                out.push(Suggestion { id: "list:${list.id}", title: "~${list.name}", line: "${line[0..at]}$token " })
+            }
+        },
+        .Tag { at, query } => for tag in cache.tags {
+            if out.len() == MAX_SUGGESTIONS { break }
+            if std.text.lower(tag).contains(query) {
+                out.push(Suggestion { id: "tag:$tag", title: "#$tag", line: "${line[0..at]}#$tag " })
+            }
+        },
+    }
+    out
+}
+
+/// Take new search text. Call it before the text goes into the state.
+pub fn change_line(mut s: State) {
+    s.add.error = ""
+    if s.add.added_title.is_empty() { return }
+    // The argument is added, so an empty search box must not bring it back.
+    if s.query.is_empty() { s.add.argument = "" }
+    s.add.added_title = ""
+}
+
+// --- Create ---
+
+/// Create the task of the row `row_id`. With `keep_open` the window stays open after the reply.
+pub fn submit_add(mut s: State, row_id: str, keep_open: bool) needs { plugin.Http, std.sys.Clock, std.sys.Random } {
+    if is_adding(s) || !s.add.added_title.is_empty() { return }
+    s.selected = row_id.clone()
+    refresh_add(mut s)
+    s.add.error = add_problem(s)
+    if !s.add.error.is_empty() { return }
+    let list_id = match s.add.list { .Some(list) => list.id.clone(), .None => "" }
+    let ids = new_ids(s.add.draft.items.len())
+    let task = bladetick.parse.draft_to_task(s.add.draft, list_id, s.add.today, s.account.offset_min ?? 0, ids)
+    let body = std.bytes.of_str(std.json.encode<bladetick.parse.NewTask>(task))
+    match try bladetick.api.send("POST", TASK_PATH, body, bladetick.api.TOKEN_KEY) {
+        .Ok(id) => add_pending(mut s, id, .AddTask { line: add_line(s), title: task.title.clone(), keep_open }),
+        .Err(error) => s.add.error = "Could not send the task: ${error.message("the request did not start")}",
+    }
+}
+
+/// Why the draft cannot be sent, or "".
+priv fn add_problem(s: State) -> str {
+    if s.add.too_long { return TOO_LONG }
+    if s.add.draft.title.is_empty() { return "Type a title for the task." }
+    list_problem(s)
+}
+
+/// Spaces separate words, and semicolons separate checklist items.
+priv fn is_too_long(line: str) -> bool {
+    if line.len() > MAX_LINE_BYTES { return true }
+    let bytes = std.bytes.of_str(line)
+    let parts: u64 = 0
+    let separators: Vec<u8> = [' ', ';', '\t', '\n']
+    for b in separators { parts += std.bytes.count_byte(bytes, b) }
+    parts > MAX_LINE_WORDS
+}
+
+/// Why the `~list` in the line has no list, or "".
+priv fn list_problem(s: State) -> str {
+    if s.add.draft.list_query.is_empty() || s.add.list is .Some(_) { return "" }
+    if s.lists.synced_ms == 0 {
+        if is_loading_lists(s) { return "The lists are still loading. Try again in a moment." }
+        if !s.lists_error.is_empty() { return s.lists_error.clone() }
+    }
+    "No list matches “${s.add.draft.list_query}”."
+}
+
+/// IDs for new checklist items, in the 24-character form that TickTick uses.
+priv fn new_ids(count: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
+    let out: Vec<str> = []
+    if count == 0 { return out }
+    let seconds = (clock_ms() / 1000).to_u64()
+    // Without random bytes the time in the ID still differs for each task.
+    let seed: u64 = 0
+    for b in (try std.sys.Random.bytes(8)).ok() ?? [] { seed = (seed << 8) | b.to_u64() }
+    for i in 0..count {
+        let id = std.text.Builder.new()
+        id.push_hex(seconds, 8, .Lower)
+        id.push_hex(std.rand.splitmix_word(seed, i), 16, .Lower)
+        out.push(id.finish())
+    }
+    out
+}
+
+/// TickTick has answered the create of `line`, or the request has failed.
+pub fn finish_add(
+    mut s: State,
+    line: str,
+    title: str,
+    keep_open: bool,
+    result: Result<plugin.HttpResponse, plugin.Error>,
+) needs { plugin.Shell, plugin.Notify } {
+    let same_line = add_line(s) == line
+    match bladetick.api.read_reply(result) {
+        .Ok(_) => {
+            s.add.error = ""
+            s.add.keep_dates = false
+            if same_line { s.add.added_title = title.clone() }
+            else if s.add.argument == line { s.add.argument = "" }
+            // The window stays open when the user has already gone on to other text or another screen.
+            if !keep_open && same_line && top_screen(s) is .Add { plugin.Shell.close() }
+            plugin.Notify.toast("Added: $title")
+        },
+        .Err(error) => {
+            let reason = if bladetick.api.may_have_arrived(result) { "${error.short()} $MAYBE_ADDED" } else { error.message() }
+            s.add.error = if same_line { reason } else { "“$title”: $reason" }
+        },
+    }
+}
+
+/// Tell the user when a request to add a task was cancelled, because TickTick may have received it.
+priv fn warn_cancelled_add(mut s: State) {
+    if is_adding(s) { s.add.error = "The add was interrupted. $MAYBE_ADDED" }
+}
+
+priv fn is_adding(s: State) -> bool {
+    for p in s.pending { if p.work is .AddTask { .. } { return true } }
+    false
+}
+
+// --- Lists and tags ---
+
+/// Get the lists and the tags from TickTick.
+pub fn load_lists(mut s: State) needs { plugin.Http } {
+    if is_loading_lists(s) { return }
+    s.lists_error = ""
+    match try bladetick.api.send("GET", LISTS_PATH, [], bladetick.api.TOKEN_KEY) {
+        .Ok(id) => add_pending(mut s, id, .LoadLists),
+        .Err(error) => s.lists_error = error.message("Could not send the request for the lists."),
+    }
+    // Tags only feed the suggestions, so a failure is silent.
+    if (try bladetick.api.send("GET", TAGS_PATH, [], bladetick.api.TOKEN_KEY)) is .Ok(id) {
+        add_pending(mut s, id, .LoadTags)
+    }
+}
+
+pub fn finish_lists(mut s: State, result: Result<plugin.HttpResponse, plugin.Error>) needs { plugin.Store, std.sys.Clock } {
+    match bladetick.api.read_lists(result) {
+        .Ok(lists) => {
+            s.lists.lists = lists
+            s.lists.synced_ms = clock_ms()
+            // The lists are in memory. When the store is full, the next launch gets them again.
+            let _ = try bladetick.store.save_lists(s.lists)
+            let _ = try save_list_count(mut s, s.lists.lists.len())
+        },
+        .Err(error) => s.lists_error = error.message(),
+    }
+}
+
+pub fn finish_tags(mut s: State, result: Result<plugin.HttpResponse, plugin.Error>) needs { plugin.Store } {
+    if bladetick.api.read_tags(result) is .Ok(tags) {
+        s.lists.tags = tags
+        let _ = try bladetick.store.save_lists(s.lists)
+    }
+}
+
+priv fn is_loading_lists(s: State) -> bool {
+    for p in s.pending { if p.work is .LoadLists { return true } }
+    false
+}
+
+// --- View ---
+
+priv fn add_view(s: State) -> plugin.View {
+    let account = plugin.action("account", "Open Account", icon: "person.crop.circle", shortcut: "cmd+shift+u")
+    let line = add_line(s)
+    let is_empty = std.text.trim(line).is_empty()
+    let sections: Vec<plugin.Section> = []
+    if !is_empty {
+        sections.push(plugin.section("Preview", [preview_row(s)]))
+        if !s.add.suggestions.is_empty() {
+            let rows: Vec<plugin.ListItem> = []
+            for row in s.add.suggestions { rows.push(suggestion_row(s, row)) }
+            sections.push(plugin.section(if s.add.suggestions[0].id.starts_with("list:") { "Lists" } else { "Tags" }, rows))
+        }
+    }
+    plugin.list(
+        placeholder: "call bank tomorrow 3pm !high #admin ~Personal",
+        sections: sections,
+        selected: .Some(s.selected.clone()),
+        loading: is_adding(s) || (is_loading_lists(s) && s.lists.synced_ms == 0),
+        error: s.add.error.clone(),
+        detail: !is_empty,
+        empty: .Some(plugin.empty("Type a task",
+            icon: "plus.circle",
+            message: "tomorrow 3pm, fri, every mon · !high · #tag · ~list · remind 30m · :: item; item · \"quoted text\" stays in the title")),
+        // Enter runs the first action, so without a row it must be the add.
+        actions: if is_empty { [plugin.action("add", "Add Task", icon: "plus"), account] } else { [account] },
+    )
+}
+
+/// Only the selected row has the whole set and the metadata, see "Row actions" in the plan.
+priv fn add_actions(s: State, row_id: str) -> Vec<plugin.Action> {
+    let out: Vec<plugin.Action> = [plugin.action("add", "Add Task", icon: "plus")]
+    if s.selected == row_id {
+        out.push(plugin.action("add-keep-open", "Add and Keep Open", icon: "plus.circle", shortcut: "cmd+enter"))
+        out.push(plugin.action("keep-dates",
+            if s.add.keep_dates { "Read Date Words Again" } else { "Keep Date Words in Title" },
+            icon: "calendar", shortcut: "cmd+shift+d"))
+    }
+    out
+}
+
+priv fn preview_row(s: State) -> plugin.ListItem {
+    // Tab on the preview takes the first suggestion.
+    let completion = if s.add.suggestions.is_empty() { "" } else { s.add.suggestions[0].line.clone() }
+    let actions = add_actions(s, PREVIEW_ROW)
+    if !s.add.added_title.is_empty() {
+        return plugin.item(PREVIEW_ROW, "Added: ${s.add.added_title}",
+            subtitle: "Change the text to add another task", icon: "checkmark.circle.fill", tint: "green", completion: completion, actions: actions)
+    }
+    if s.add.too_long {
+        return plugin.item(PREVIEW_ROW, TOO_LONG, icon: "exclamationmark.triangle", tint: "red", actions: actions)
+    }
+    let problem = list_problem(s)
+    plugin.item(PREVIEW_ROW,
+        if s.add.draft.title.is_empty() { "Untitled" } else { s.add.draft.title.clone() },
+        subtitle: if problem.is_empty() { due_text(s) } else { problem.clone() },
+        icon: if problem.is_empty() { "circle" } else { "exclamationmark.triangle" },
+        tint: if problem.is_empty() { "blue" } else { "red" },
+        completion: completion,
+        metadata: if s.selected == PREVIEW_ROW { draft_facts(s) } else { [] },
+        actions: actions,
+    )
+}
+
+priv fn suggestion_row(s: State, row: Suggestion) -> plugin.ListItem {
+    plugin.item(row.id, row.title,
+        icon: if row.id.starts_with("list:") { "folder" } else { "tag" },
+        completion: row.line.clone(),
+        accessory: "Tab",
+        metadata: if s.selected == row.id { draft_facts(s) } else { [] },
+        actions: add_actions(s, row.id),
+    )
+}
+
+/// "Tomorrow 3:00 PM" for the row.
+priv fn due_text(s: State) -> str {
+    let time = time_text(s.add.draft)
+    if time.is_empty() { date_text(s) } else { "${date_text(s)} $time" }
+}
+
+/// The day, or the first and the last day.
+priv fn date_text(s: State) -> str {
+    let today = s.add.today
+    let due = match s.add.draft.due { .Some(minute) => bladetick.dates.day_of(minute), .None => return "Today" }
+    let start = match s.add.draft.start { .Some(minute) => bladetick.dates.day_of(minute), .None => due }
+    if start == due { return bladetick.dates.day_label(due, today) }
+    "${bladetick.dates.day_label(start, today)} to ${bladetick.dates.day_label(due, today)}"
+}
+
+/// "3:00 PM", "2:00 PM to 4:00 PM", or "" for an all-day task.
+priv fn time_text(d: bladetick.parse.Draft) -> str {
+    let due = d.due ?? return ""
+    if d.all_day { return "" }
+    match d.start {
+        .Some(start) => "${bladetick.dates.time_label(start)} to ${bladetick.dates.time_label(due)}",
+        .None => bladetick.dates.time_label(due),
+    }
+}
+
+/// Every field of the task as TickTick will get it.
+priv fn draft_facts(s: State) -> Vec<plugin.MetaRow> {
+    let d = s.add.draft
+    let list = match s.add.list {
+        .Some(found) => found.name.clone(),
+        .None => if d.list_query.is_empty() { "Inbox" } else { "No match for “${d.list_query}”" },
+    }
+    let out: Vec<plugin.MetaRow> = [plugin.meta("Title", d.title), plugin.meta("Date", date_text(s))]
+    let time = time_text(d)
+    if !time.is_empty() { out.push(plugin.meta("Time", time)) }
+    if d.priority is .Some(value) { out.push(plugin.meta("Priority", bladetick.parse.priority_label(value))) }
+    out.push(plugin.meta("List", list))
+    if !d.tags.is_empty() { out.push(plugin.meta_tags("Tags", d.tags)) }
+    if !d.repeat_label.is_empty() { out.push(plugin.meta("Repeat", d.repeat_label)) }
+    if !d.reminder_label.is_empty() { out.push(plugin.meta("Reminder", d.reminder_label)) }
+    if !d.items.is_empty() { out.push(plugin.meta("Checklist", std.text.join(d.items, "; "))) }
+    out
+}

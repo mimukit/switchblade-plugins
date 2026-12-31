@@ -8,6 +8,7 @@ namespace bladetick
 @derive(Eq, Copy)
 pub enum Screen {
     Tasks
+    Add
     Account
     SignIn
 }
@@ -19,6 +20,11 @@ pub enum Work {
     CheckToken { offset_min: i64 }
     /// Count the lists again for the Account screen.
     CountLists
+    /// Fill the list and tag suggestions.
+    LoadLists
+    LoadTags
+    /// Create the task that `line` describes.
+    AddTask { line: str, title: str, keep_open: bool }
 }
 
 pub struct Pending {
@@ -36,28 +42,65 @@ pub struct State {
     pub pending: Vec<Pending> = []
     pub account: Account = Account {}
     pub form: SignInForm = SignInForm {}
+    pub add: AddScreen = AddScreen {}
+    pub lists: bladetick.store.ListCache = bladetick.store.ListCache {}
+    /// Why the last request for the lists failed, or "".
+    pub lists_error: str = ""
 }
 
-pub fn init(ctx: plugin.InitContext) -> State needs { plugin.Store, plugin.Secrets } {
-    let s = State { screens: [root_screen(ctx.trigger)], selected: ACCOUNT_ROW }
+pub fn init(ctx: plugin.InitContext) -> State needs { plugin.Http, plugin.Store, plugin.Secrets, std.sys.Clock } {
+    let s = State {}
+    if ctx.trigger is .Command { name, arg } && name == "add" {
+        s.screens = [.Add]
+        s.add.argument = std.text.trim(arg)
+    } else {
+        s.screens = [.Tasks]
+    }
+    s.selected = first_row(s)
     load_account(mut s)
-    if !s.account.is_ready() { open_sign_in(mut s) }
+    if s.account.is_ready() { open_root(mut s) } else { open_sign_in(mut s) }
     s
 }
 
-priv fn root_screen(_trigger: plugin.Trigger) -> Screen {
-    .Tasks
+/// The row that Switchblade selects after typing: the first one of the root list.
+priv fn first_row(s: State) -> str {
+    if s.screens[0] is .Add { PREVIEW_ROW } else { ACCOUNT_ROW }
 }
 
-pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify } {
+/// Load what the root screen shows. The account must be ready.
+priv fn open_root(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
+    if s.screens[0] is .Add { open_add(mut s) }
+}
+
+/// Leave the sign-in form with a working account. Add Task goes on with the task. The task list shows
+/// the account first.
+pub fn leave_sign_in(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
+    if s.screens[0] is .Add { s.screens = [.Add] } else { show_above_root(mut s, .Account) }
+    open_root(mut s)
+}
+
+pub fn on(mut s: State, ev: plugin.Event) needs {
+    plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, plugin.Shell, std.sys.Clock, std.sys.Random,
+} {
+    handle(mut s, ev)
+    if top_screen(s) is .Add { refresh_add(mut s) }
+}
+
+priv fn handle(mut s: State, ev: plugin.Event) needs {
+    plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, plugin.Shell, std.sys.Clock, std.sys.Random,
+} {
     match ev {
         .Query { text, .. } => {
+            if text != s.query { change_line(mut s) }
             s.query = text.clone()
             // Switchblade moves to the first row after typing and sends no Select event.
-            s.selected = ACCOUNT_ROW
+            s.selected = first_row(s)
         },
         .Select { id } => s.selected = id.clone(),
-        .Action { id, .. } => match id {
+        .Action { id, item_id } => match id {
+            "add" => submit_add(mut s, item_id, false),
+            "add-keep-open" => submit_add(mut s, item_id, true),
+            "keep-dates" => s.add.keep_dates = !s.add.keep_dates,
             "account" => open_account(mut s),
             "edit-account" => open_sign_in(mut s),
             "sign-out" => sign_out(mut s),
@@ -65,12 +108,21 @@ pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Http, plugin.Store, plu
         },
         .Submit { fields } => if top_screen(s) is .SignIn { submit_sign_in(mut s, fields) },
         .Back => go_back(mut s),
-        .Refresh { .. } => if top_screen(s) is .Account { count_lists(mut s) },
+        .Refresh { .. } => match top_screen(s) {
+            .Account => count_lists(mut s),
+            .Add => load_lists(mut s),
+            .Tasks | .SignIn => (),
+        },
+        // The window can show again a long time after it closed.
+        .Resume => if top_screen(s) is .Add { update_lists(mut s) },
         .HttpDone { id, result } => {
             let work = take_pending(mut s, id) ?? return
             match work {
                 .CheckToken { offset_min } => finish_token_check(mut s, offset_min, result),
                 .CountLists => finish_count(mut s, result),
+                .LoadLists => finish_lists(mut s, result),
+                .LoadTags => finish_tags(mut s, result),
+                .AddTask { line, title, keep_open } => finish_add(mut s, line, title, keep_open, result),
             }
         },
         _ => (),
@@ -80,6 +132,7 @@ pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Http, plugin.Store, plu
 pub fn draw(s: State) -> plugin.View {
     match top_screen(s) {
         .Tasks => tasks_view(s),
+        .Add => add_view(s),
         .Account => account_view(s),
         .SignIn => sign_in_view(s),
     }
@@ -113,6 +166,7 @@ pub fn add_pending(mut s: State, id: plugin.ReqId, work: Work) {
 /// Cancel every request, so that no reply for the current account can arrive later. Call it before the
 /// account changes or goes away. Work that a later screen tracks outside `pending` must also end here.
 pub fn drop_all_pending(mut s: State) needs { plugin.Http } {
+    warn_cancelled_add(mut s)
     for p in s.pending { plugin.Http.cancel(p.id) }
     s.pending = []
 }

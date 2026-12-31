@@ -43,6 +43,27 @@ pub fn ApiError.message(error: ApiError) -> str {
     }
 }
 
+/// The failure without advice, for a write that the user must check first.
+pub fn ApiError.short(error: ApiError) -> str {
+    match error {
+        .Offline { detail } => if detail.is_empty() { "TickTick did not reply." } else { "TickTick did not reply ($detail)." },
+        .Status { code } => "TickTick returned HTTP $code.",
+        _ => error.message(),
+    }
+}
+
+/// True when a failed write may still have changed something in TickTick: no reply came, or the server
+/// failed. A request that Switchblade did not send, or that TickTick refused, changed nothing.
+pub fn may_have_arrived(result: Result<plugin.HttpResponse, plugin.Error>) -> bool {
+    match result {
+        .Ok(response) => response.status >= 500,
+        .Err(error) => match error.kind {
+            .Timeout | .Network | .Io => error.detail != "HTTP request failed to start",
+            _ => false,
+        },
+    }
+}
+
 /// Send a request that the host signs with the secret under `secret_key`.
 pub fn send(method: str, path: str, body: Vec<u8>, secret_key: str) -> plugin.ReqId needs { plugin.Http } fails { plugin.Error } {
     let headers: Vec<plugin.Header> = [plugin.Header { name: "Accept", value: "application/json" }]
@@ -102,15 +123,67 @@ pub fn decode_json(body: Vec<u8>) -> Result<std.json.Value, ApiError> {
     }
 }
 
-/// The number of lists in the reply to `GET /open/v1/project`.
-pub fn read_list_count(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<u64, ApiError> {
+/// The value of a reply whose body is a JSON list.
+priv fn read_list_value(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<std.json.Value, ApiError> {
     let body = match read_reply(result) {
         .Ok(bytes) => bytes,
         .Err(error) => return .Err(error),
     }
     match decode_json(body) {
+        .Ok(value) => if value is std.json.Value.List { .. } { .Ok(value) } else { .Err(.BadReply) },
+        .Err(error) => .Err(error),
+    }
+}
+
+/// The number of lists in the reply to `GET /open/v1/project`.
+pub fn read_list_count(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<u64, ApiError> {
+    match read_list_value(result) {
         .Ok(std.json.Value.List { items }) => .Ok(items.len()),
         .Ok(_) => .Err(.BadReply),
         .Err(error) => .Err(error),
+    }
+}
+
+/// The lists in the reply to `GET /open/v1/project`. An item without an ID or a name is left out.
+pub fn read_lists(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<Vec<bladetick.store.TickList>, ApiError> {
+    let items = match read_list_value(result) {
+        .Ok(std.json.Value.List { items }) => items,
+        .Ok(_) => return .Err(.BadReply),
+        .Err(error) => return .Err(error),
+    }
+    let out: Vec<bladetick.store.TickList> = []
+    for i in 0..items.len() {
+        let id = text_field(items[i], "id")
+        let name = text_field(items[i], "name")
+        if id.is_empty() || name.is_empty() { continue }
+        let closed = json_field(items[i], "closed") is .Some(std.json.Value.Bool { value }) && value
+        out.push(bladetick.store.TickList { id, name, closed })
+    }
+    .Ok(out)
+}
+
+/// The tag names in the reply to `GET /open/v1/tag`. A tag is an object with a name, or only the name.
+pub fn read_tags(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<Vec<str>, ApiError> {
+    let items = match read_list_value(result) {
+        .Ok(std.json.Value.List { items }) => items,
+        .Ok(_) => return .Err(.BadReply),
+        .Err(error) => return .Err(error),
+    }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let name = match items[i] { std.json.Value.Str { value } => value.clone(), _ => text_field(items[i], "name") }
+        if !name.is_empty() { out.push(name) }
+    }
+    .Ok(out)
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try value.get(key)).ok()
+}
+
+priv fn text_field(value: std.json.Value, key: str) -> str {
+    match json_field(value, key) {
+        .Some(std.json.Value.Str { value: text }) => text.clone(),
+        _ => "",
     }
 }

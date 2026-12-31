@@ -64,7 +64,7 @@ pub fn open_sign_in(mut s: State) {
     push_screen(mut s, .SignIn)
 }
 
-pub fn submit_sign_in(mut s: State, fields: Vec<plugin.FieldEntry>) needs { plugin.Http, plugin.Store, plugin.Secrets } {
+pub fn submit_sign_in(mut s: State, fields: Vec<plugin.FieldEntry>) needs { plugin.Http, plugin.Store, plugin.Secrets, std.sys.Clock } {
     cancel_token_check(mut s)
     let token = field_text(fields, TOKEN_FIELD)
     s.form = SignInForm { offset_text: field_text(fields, OFFSET_FIELD) }
@@ -82,7 +82,7 @@ pub fn submit_sign_in(mut s: State, fields: Vec<plugin.FieldEntry>) needs { plug
             s.form.error = "Enter the API token."
         } else {
             match try save_offset(mut s, offset_min) {
-                .Ok(_) => { s.account.error = ""; show_above_root(mut s, .Account) },
+                .Ok(_) => { s.account.error = ""; leave_sign_in(mut s) },
                 .Err(error) => s.form.error = error.message("Could not save the UTC offset."),
             }
         }
@@ -119,7 +119,7 @@ pub fn finish_token_check(
     mut s: State,
     offset_min: i64,
     result: Result<plugin.HttpResponse, plugin.Error>,
-) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify } {
+) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
     match bladetick.api.read_list_count(result) {
         .Ok(count) => {
             drop_all_pending(mut s)
@@ -130,7 +130,7 @@ pub fn finish_token_check(
                 return
             }
             s.form = SignInForm {}
-            show_above_root(mut s, .Account)
+            leave_sign_in(mut s)
             plugin.Notify.toast("Signed in to TickTick")
         },
         .Err(error) => {

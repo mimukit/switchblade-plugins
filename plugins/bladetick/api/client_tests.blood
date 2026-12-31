@@ -27,3 +27,14 @@ test "decode_json limits the values and the bytes of a body" {
     assert decode_json(nested) == .Err(.TooLarge)
     assert decode_json(std.bytes.of_str("[[[]]]")) is .Ok(_)
 }
+
+test "read_lists and read_tags keep the named items" {
+    let lists = read_lists(reply(200, "[{\"id\":\"p1\",\"name\":\"Home\",\"closed\":null},{\"id\":\"p2\",\"name\":\"Old\",\"closed\":true},{\"id\":\"p3\"},7]"))
+    assert lists == .Ok([
+        bladetick.store.TickList { id: "p1", name: "Home" },
+        bladetick.store.TickList { id: "p2", name: "Old", closed: true },
+    ])
+    assert read_lists(reply(200, "{}")) == .Err(.BadReply)
+    assert read_tags(reply(200, "[{\"name\":\"home\",\"label\":\"Home\"},\"work\",{}]")) == .Ok(["home", "work"])
+    assert read_tags(reply(500, "")) == .Err(.Status { code: 500 })
+}

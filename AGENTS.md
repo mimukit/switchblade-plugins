@@ -23,6 +23,7 @@ Put a pure test in a `*_tests.blood` file beside the source. Put a whole-plugin 
 - Do not name a `pub fn` `init`, `on`, `draw`, `run`, `search` or `on_action` outside `plugin.blood`. The builder finds the entry functions by name in every source file.
 - Do not edit or build inside `.toolchain/`. `scripts/test.sh` stages copies in `.build/test/`.
 - Do not run Switchblade's `scripts/bootstrap.sh`. It can add a code-signing certificate to the login Keychain. `scripts/install-toolchain.sh` installs only the compiler.
+- Keep the Switchblade notice in `plugins/bladetick/dates/`: `civil.blood` and `words.blood` are adapted from its source, and their headers name the commit.
 - Never commit a token, a `.env` file or a built `.wasm` file.
 - Keep a secret in `plugin.Secrets` and send it through the `secret_header` fields of a request. Never put a secret in `plugin.Store` or a log line.
 - This repo is public. Do not put personal task data in a fixture, a test or a doc.

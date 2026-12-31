@@ -20,3 +20,14 @@ name = "tasks"
 title = "Tasks"
 mode = "view"
 keywords = ["ticktick", "todo", "task"]
+
+[[commands]]
+name = "add"
+title = "Add Task"
+mode = "view"
+keywords = ["ticktick", "todo", "task", "new", "create"]
+
+[[commands.arguments]]
+name = "text"
+placeholder = "call bank tomorrow 3pm"
+optional = true

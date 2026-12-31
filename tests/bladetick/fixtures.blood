@@ -18,3 +18,26 @@ pub fn open_signed_in() -> harness.Launcher needs { std.sys.Fs, plugin.host.Entr
         [("token", "tp_synthetic_token_123")],
     ))
 }
+
+/// Wednesday 7 October 2026, 16:00 at UTC+06:00.
+pub const ADD_NOW_MS: i64 = 1_791_367_200_000
+
+/// Start the add command with this disk state, at `ADD_NOW_MS`.
+pub fn open_add(disk: harness.Disk, arg: str) -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
+    let wasm: Vec<u8> = (try std.sys.Fs.read("plugins/bladetick/plugin.wasm")).ok() ?? []
+    harness.launch(wasm, manifest(), command: "add", arg: arg.clone(), disk: disk.clone(), now_ms: ADD_NOW_MS)
+}
+
+/// A signed-in disk whose lists and tags are `age_ms` old.
+pub fn add_disk(age_ms: i64) -> harness.Disk {
+    let lists = "{\"synced_ms\":${ADD_NOW_MS - age_ms},\"lists\":[{\"id\":\"p1\",\"name\":\"Personal\",\"closed\":false},{\"id\":\"p2\",\"name\":\"bladetick test\",\"closed\":false},{\"id\":\"p3\",\"name\":\"Old work\",\"closed\":true},{\"id\":\"p4\",\"name\":\"Work\",\"closed\":false}],\"tags\":[\"admin\",\"home\"]}"
+    harness.Disk.of(
+        [("account/offset", "+06:00"), ("cache/lists", lists)],
+        [("token", "tp_synthetic_token_123")],
+    )
+}
+
+/// Start the add command signed in, with fresh lists and no argument.
+pub fn open_add_ready() -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
+    open_add(add_disk(0), "")
+}
