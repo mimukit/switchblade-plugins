@@ -38,7 +38,7 @@ Phases 5 and 6 are later work. They add date and priority changes, and checklist
 | Changed keys | Account is `⌘⇧U` and sort is `⌘⇧O`. Switchblade handles `⌘⇧A` (Audio) and `⌘⇧S` (Schedule) before a plugin sees them. It also takes `⌘⇧` with V, E, M, W, B and P, and `⌘` with Q, W, K and comma. |
 | `⌘⌫` | Deletes only when the search box is empty. With text in the box, Switchblade clears the text. The `⌘K` menu always has Delete. |
 | Hidden window | A write continues. Switchblade suspends the plugin but still delivers `HttpDone`. |
-| Interrupted write | The start of any plugin command cancels the requests of the open one. The plugin stores a marker with the list ID before each write and removes it after the reply. At the next open it syncs each marked list. |
+| Interrupted write | The start of any plugin command cancels the requests of the open one. The plugin stores a marker with the list ID before each write and removes it after a successful reply. After a failed write, the marker stays until a sync of that list succeeds. At the next open it syncs each marked list. |
 | Add Task on `↵` | Waits for the TickTick reply, then closes the window. A failed write keeps the text and shows the error. |
 | Add Task on `⌘↵` | Shows "Added" and ignores another add until the text changes, because a plugin cannot clear the search box. Esc clears it. |
 | Root argument | The `add` command declares one optional argument. Its text is the draft while the search box is empty. |

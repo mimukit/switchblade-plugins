@@ -25,6 +25,8 @@ priv const FIELDS: u64 = 14
 
 /// A part has at most this many bytes, or one longer task.
 pub const PART_BYTES: u64 = 40_000
+/// The largest reply needs about 130 parts, and Add Task can add one for each new task.
+priv const MAX_PARTS: u64 = 400
 /// The most bytes that a record keeps of each text, so that every record fits into a part that one
 /// event can write.
 pub const MAX_NOTES: u64 = 20_000
@@ -102,6 +104,8 @@ pub struct PartReader {
     priv text: str
     priv at: u64
     priv part: u64
+    /// A record cannot be read, so the stored list cannot be used.
+    priv damaged: bool = false
 }
 
 pub fn list_key(list_id: str) -> str { "cache/list/$list_id" }
@@ -201,8 +205,12 @@ priv fn push_items(mut out: str, items: Vec<str>) {
 
 priv fn minutes_of(text: str) -> Option<i64> {
     if text.is_empty() { return .None }
-    (try std.num.parse_i64(text)).ok()
+    let minutes = (try std.num.parse_i64(text)).ok() ?? return .None
+    // The years 0 to 9999 fit, and a larger number would overflow in the date code.
+    if minutes > MAX_MINUTES || minutes < 0 - MAX_MINUTES { .None } else { .Some(minutes) }
 }
+
+priv const MAX_MINUTES: i64 = 5_000_000_000
 
 /// Read the parts of a record that `Task` keeps. A damaged record gives None.
 pub fn read_task(move raw: str) -> Option<Task> {
@@ -216,10 +224,11 @@ pub fn read_task(move raw: str) -> Option<Task> {
     }
     let id = raw[0..ends[0]].clone()
     if id.is_empty() { return .None }
-    let priority = if ends[2] == ends[1] + 2 { (raw.byte(ends[1] + 1) - '0').to_u64() } else { 0 }
+    let priority: u64 = match raw[(ends[1] + 1)..ends[2]] { "0" => 0, "1" => 1, "3" => 3, "5" => 5, _ => return .None }
     let all_day = raw.byte(ends[2] + 1) == '1'
     let start = minutes_of(raw[(ends[3] + 1)..ends[4]])
     let due = minutes_of(raw[(ends[4] + 1)..ends[5]])
+    if (start is .None && ends[4] > ends[3] + 1) || (due is .None && ends[5] > ends[4] + 1) { return .None }
     .Some(Task { id, priority, all_day, start, due, text_at: at, raw: move raw })
 }
 
@@ -334,6 +343,7 @@ priv fn read_head(text: str) -> Option<ListHead> {
     if fields.len() != 3 || fields[0] != FORMAT { return .None }
     let synced_ms = (try std.num.parse_i64(fields[1])).ok() ?? return .None
     let parts = (try std.num.parse_u64(fields[2])).ok() ?? return .None
+    if synced_ms < 0 || parts > MAX_PARTS { return .None }
     .Some(ListHead { synced_ms, parts })
 }
 
@@ -353,19 +363,21 @@ priv fn read_part(move text: str, head: ListHead, part: u64) -> Option<PartReade
     .Some(PartReader { at: end + 1, part, text: move text })
 }
 
-/// The next task of a part, or None at its end.
+/// The next task of a part, or None at its end and at a damaged record, see `is_damaged`.
 pub fn PartReader.next(mut reader: PartReader) -> Option<Task> {
-    while reader.at < reader.text.len() {
-        let end = std.text.find_byte_in(reader.text, reader.at, reader.text.len(), 0x1e)
-        let raw = reader.text[reader.at..end].clone()
+    if reader.at >= reader.text.len() { return .None }
+    let end = std.text.find_byte_in(reader.text, reader.at, reader.text.len(), 0x1e)
+    let raw = reader.text[reader.at..end].clone()
+    if end < reader.text.len() && read_task(move raw) is .Some(task) {
         reader.at = end + 1
-        if read_task(move raw) is .Some(task) {
-            task.part = reader.part
-            return .Some(move task)
-        }
+        task.part = reader.part
+        return .Some(move task)
     }
+    reader.damaged = true
     .None
 }
+
+pub fn PartReader.is_damaged(reader: PartReader) -> bool { reader.damaged }
 
 /// Write one part of a list. The head must follow when its time or its number of parts is new.
 pub fn save_part(list_id: str, synced_ms: i64, part: u64, tasks: Vec<Task>) needs { plugin.Store } fails { plugin.Error } {
@@ -399,6 +411,7 @@ pub fn drop_heads(list_ids: Vec<str>) needs { plugin.Store } {
 /// parts. False when there is no stored list, or no room.
 pub fn append_to_list(list_id: str, task: Task) -> bool needs { plugin.Store } {
     let head = load_head(list_id) ?? return false
+    if head.parts == MAX_PARTS { return false }
     let added = task.clone()
     added.part = head.parts
     if (try save_part(list_id, head.synced_ms, head.parts, [move added])) is .Err(_) { return false }

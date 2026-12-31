@@ -54,6 +54,30 @@ test "Back to an old list syncs it, and Back to a fresh one sends nothing" {
     }
 }
 
+test "Back syncs every old list while the sync of one list runs" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(cached([("p1", alpha_bravo()), ("p2", [task_json("z", "p2", "Zulu", 7)])]))
+        l.press("cmd+enter")
+        l.press("cmd+n")
+        l.send(.Suspend)
+        l.hidden = true
+        l.now_ms += 3 * 60 * 60_000
+        l.show()
+        assert answer(mut l, "/project", 200, lists_json(["p1", "p2"]))
+        assert answer(mut l, "/tag", 200, "[]")
+        l.fail_request(l.requests[0].id, .Timeout, "")
+        l.run_frames()
+        assert paths(l) == ["GET /project/p1/data"]
+        l.press("escape")
+        // The request that is on its way is not sent again.
+        let all: Vec<str> = ["GET /project/p1/data", "GET /project/inbox/data", "GET /project/p2/data"]
+        assert paths(l) == all
+        l.press("cmd+n")
+        l.press("escape")
+        assert paths(l) == all
+    }
+}
+
 // --- A failed add ---
 
 test "an add that fails after the user left Add Task shows on the list and can be sent again" {
@@ -267,6 +291,21 @@ test "after a failed undo the newest complete is undone first" {
     }
 }
 
+test "a complete and its undo that both fail leave the task on the list" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("cmd+enter")
+        l.press("cmd+z")
+        // The complete, the undo and the sync have no network.
+        while !l.requests.is_empty() { l.fail_request(l.requests[0].id, .Network, ""); l.run_frames() }
+        assert l.row_ids() == ["a", "b", "c", "d", "e", "error:p1"]
+        assert l.error().contains("Could not reopen “Alpha”")
+        // The task is open, so there is nothing to undo.
+        l.press("cmd+z")
+        assert l.requests.is_empty()
+    }
+}
+
 // --- Sign-out ---
 
 test "sign-out and a new token name the changes that wait" {
@@ -306,6 +345,42 @@ test "sign-out and a new token name the changes that wait" {
 }
 
 // --- A model of TickTick ---
+
+/// Random completes and undos while no sync works. The rows must show what TickTick confirmed last.
+fn play_without_sync(disk: harness.Disk, seed: u64) needs { std.sys.Fs, plugin.host.Entropy } {
+    let l = open_tasks(disk)
+    let confirmed: Vec<str> = ["a", "b", "c", "d", "e"]
+    let step: u64 = 0
+    while step < 40 || !l.requests.is_empty() {
+        let dice = std.rand.splitmix_word(50_000 + seed, step)
+        step += 1
+        // The last steps only answer.
+        match if step <= 40 { dice % 6 } else { 5 } {
+            0 | 1 => l.press("cmd+enter"),
+            2 | 3 => l.press("cmd+z"),
+            4 => l.press("down"),
+            _ => if !l.requests.is_empty() {
+                let r = l.requests[(dice >> 8) % l.requests.len()].clone()
+                let luck = (dice >> 16) % 6
+                if r.method == "GET" || luck < 2 { l.fail_request(r.id, .Timeout, "") } else {
+                    let status: u16 = match luck { 2 => 429, 3 => 500, _ => 200 }
+                    if status == 200 {
+                        let is_complete = r.url.ends_with("/complete")
+                        let end = if is_complete { r.url.len() - 9 } else { r.url.len() }
+                        let id = r.url[(end - 1)..end].clone()
+                        confirmed = without(confirmed, id)
+                        if !is_complete { confirmed.push(id) }
+                    }
+                    l.reply(r.id, status, "")
+                }
+                l.run_frames()
+            },
+        }
+        assert l.trap == ""
+    }
+    let shown = l.row_ids()
+    for id in ["a", "b", "c", "d", "e"] { assert "$seed $id ${shown.contains(id)}" == "$seed $id ${confirmed.contains(id)}" }
+}
 
 /// The open tasks that the fake TickTick has, and the bodies that it has made but not delivered.
 struct FakeServer {
@@ -364,6 +439,7 @@ test "in 150 random sequences of writes, syncs and failures the list ends as Tic
     provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
         let disk = cached([("p1", [task_json("a", "p1", "Task a", 7), task_json("b", "p1", "Task b", 7), task_json("c", "p1", "Task c", 7), task_json("d", "p1", "Task d", 7), task_json("e", "p1", "Task e", 7)])])
         for seed in 0..150 {
+            play_without_sync(disk, seed)
             let l = open_tasks(disk)
             let f = FakeServer { open: ["a", "b", "c", "d", "e"], elsewhere: [], replies: [] }
             let taken: Vec<u64> = []

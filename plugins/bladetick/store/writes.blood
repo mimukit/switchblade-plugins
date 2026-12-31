@@ -17,6 +17,8 @@ pub struct TaskWrite {
     pub sent: bool = false
     /// The step of the complete that this write undoes, or 0.
     pub undoes: u64 = 0
+    /// True when the task is open in the last state that TickTick confirmed.
+    pub was_open: bool
 }
 
 /// A task that the user completed, reopened or added in this window. A reply to an older request must
@@ -128,8 +130,10 @@ pub fn undo_last(mut s: State) needs { plugin.Http, plugin.Store, plugin.Notify 
 
 priv fn queue_write(mut s: State, list_id: str, task: bladetick.store.Task, reopen: bool, undoes: u64) needs { plugin.Http, plugin.Store, plugin.Notify } {
     note_change(mut s.tasks, LocalChange { task: task.clone(), list_id: list_id.clone(), open: reopen })
+    // An older write has no reply yet, so TickTick has not confirmed the state that the list shows.
+    let was_open = if next_write(s.tasks, task.id) is .Some(i) { s.tasks.writes[i].was_open } else { !reopen }
     let id = s.tasks.next_step()
-    s.tasks.writes.push(TaskWrite { id, reopen, list_id: list_id.clone(), task: task.clone(), undoes })
+    s.tasks.writes.push(TaskWrite { id, reopen, list_id: list_id.clone(), task: task.clone(), undoes, was_open })
     send_writes(mut s)
 }
 
@@ -184,7 +188,8 @@ pub fn finish_write(mut s: State, write_id: u64, result: Result<plugin.HttpRespo
     let write = found ?? return
     let failure: Option<bladetick.api.ApiError> = match bladetick.api.read_reply(result) { .Ok(_) => .None, .Err(error) => .Some(error) }
     let known = !bladetick.api.may_have_arrived(result)
-    let is_open = if failure is .None { write.reopen } else { !write.reopen }
+    let is_open = if failure is .None { write.reopen } else { write.was_open }
+    for i in 0..s.tasks.writes.len() { if s.tasks.writes[i].task.id == write.task.id { s.tasks.writes[i].was_open = is_open } }
     // The user has changed the task again. A write that asks for the state that TickTick has is done.
     let skipped = false
     if known { while next_write(s.tasks, write.task.id) is .Some(i) && s.tasks.writes[i].reopen == is_open { let _ = try s.tasks.writes.remove(i); skipped = true } }
@@ -228,18 +233,18 @@ priv fn add_undo(mut t: TaskState, move entry: UndoEntry) {
     if t.undo.len() > UNDO_LIMIT { let _ = try t.undo.remove(0) }
 }
 
-/// Show the task as it was before the write, until a sync brings the state that TickTick has, and say why the write failed.
+/// Show the last state that TickTick confirmed, until a sync brings the current one, and say why the write failed.
 priv fn revert_write(mut s: State, write: TaskWrite, error: bladetick.api.ApiError) needs { plugin.Store, plugin.Notify } {
     let title = write.task.title()
-    if write.reopen {
+    if write.was_open {
+        put_task(mut s.tasks, write.list_id, write.task)
+        drop_undo(mut s.tasks, write.task.id)
+    } else if write.reopen {
         remove_task(mut s.tasks, write.task.id)
         // The task is still done, so the user can try the undo again.
         let now = s.tasks.next_step()
         let refused_at: Option<u64> = if error is .Status { code } && code < 500 { .Some(now) } else { .None }
         add_undo(mut s.tasks, UndoEntry { step: write.undoes, refused_at, list_id: write.list_id.clone(), task: write.task.clone() })
-    } else {
-        put_task(mut s.tasks, write.list_id, write.task)
-        drop_undo(mut s.tasks, write.task.id)
     }
     report_failure(mut s.tasks, "Could not ${if write.reopen { "reopen" } else { "complete" }} “$title”. ${error.message()}")
 }

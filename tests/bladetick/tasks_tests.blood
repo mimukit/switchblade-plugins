@@ -894,6 +894,73 @@ test "a stored list from an interrupted save counts as missing" {
     }
 }
 
+test "a stored list with a bad value counts as missing" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let record = "a\u{1f}p1\u{1f}PRIORITY\u{1f}1\u{1f}START\u{1f}DUE\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}Alpha\u{1f}\u{1f}\u{1f}\u{1e}"
+        let good = "$ADD_NOW_MS\u{1e}${std.text.replace(std.text.replace(std.text.replace(record, "PRIORITY", "0"), "START", "29856600"), "DUE", "29856600")}"
+        let cases: Vec<(str, str)> = [
+            ("cache/part/p1/0", std.text.replace(good, "p1\u{1f}0", "p1\u{1f}!")),
+            ("cache/part/p1/0", std.text.replace(good, "p1\u{1f}0", "p1\u{1f}7")),
+            ("cache/part/p1/0", std.text.replace(good, "29856600", "9223372036854775807")),
+            ("cache/part/p1/0", std.text.replace(good, "29856600", "-9223372036854775808")),
+            ("cache/part/p1/0", std.text.replace(good, "29856600", "soon")),
+            ("cache/part/p1/0", good[0..(good.len() - 1)].clone()),
+            ("cache/part/p1/0", "$ADD_NOW_MS\u{1e}garbage\u{1e}"),
+            ("cache/list/p1", "1\u{1f}$ADD_NOW_MS\u{1f}100000"),
+            ("cache/list/p1", "1\u{1f}$ADD_NOW_MS\u{1f}18446744073709551615"),
+            ("cache/list/p1", "1\u{1f}-9223372036854775808\u{1f}1"),
+        ]
+        let whole = five()
+        assert whole.store.commit([plugin.StoreOp { key: "cache/part/p1/0", value: .Some(std.bytes.of_str(good)) }], .None) is .Ok(_)
+        assert open_tasks(whole).requests.is_empty()
+        for case in cases {
+            let disk = five()
+            assert disk.store.commit([plugin.StoreOp { key: case.0.clone(), value: .Some(std.bytes.of_str(case.1)) }], .None) is .Ok(_)
+            let l = open_tasks(disk)
+            assert "${case.1} ${l.trap}" == "${case.1} "
+            assert l.row_ids().is_empty() && paths(l) == ["GET /project/p1/data"]
+            assert answer(mut l, "/p1/data", 200, data_json("p1", [task_json("a", "p1", "Alpha", 7)]))
+            assert l.trap == "" && l.row_ids() == ["a"]
+            let next = open_tasks(l.close())
+            assert next.row_ids() == ["a"] && next.requests.is_empty()
+        }
+    }
+}
+
+test "a stored list of the most parts loads, and a sync deletes the parts that it does not need" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let disk = five()
+        let ops: Vec<plugin.StoreOp> = [plugin.StoreOp { key: "cache/list/p1", value: .Some(std.bytes.of_str("1\u{1f}$ADD_NOW_MS\u{1f}400")) }]
+        for part in 1..400 { ops.push(plugin.StoreOp { key: "cache/part/p1/$part", value: .Some(std.bytes.of_str("$ADD_NOW_MS\u{1e}")) }) }
+        assert disk.store.commit(ops, .None) is .Ok(_)
+        let l = open_tasks(disk)
+        assert l.requests.is_empty() && l.row_ids() == ["a", "b", "c", "d", "e"]
+        l.press("cmd+shift+r")
+        assert answer(mut l, "/project", 200, lists_json(["p1"])) && answer(mut l, "/tag", 200, "[]")
+        assert answer(mut l, "/inbox/data", 200, "{}")
+        assert answer(mut l, "/p1/data", 200, data_json("p1", [task_json("a", "p1", "Alpha", 7)]))
+        assert within_task_limits(l)
+        assert l.disk().store_value("cache/part/p1/0") is .Some(_) && l.disk().store_value("cache/part/p1/399") is .None
+    }
+}
+
+test "a list that TickTick sends twice, or with the ID of the Inbox, is read once" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        for second in ["p1", "inbox"] {
+            let ids: Vec<str> = ["p1", second.clone()]
+            let l = open_tasks(new_disk())
+            assert answer(mut l, "/project", 200, lists_json(ids)) && answer(mut l, "/tag", 200, "[]")
+            assert paths(l) == ["GET /project/inbox/data", "GET /project/p1/data"]
+            assert answer(mut l, "/inbox/data", 200, "{}")
+            assert answer(mut l, "/p1/data", 200, data_json("p1", [task_json("a", "p1", "Alpha", 7)]))
+            let next = launch_tasks(l.close(), ADD_NOW_MS)
+            let frames: u64 = 0
+            while frames < 20 && next.next_frame() { frames += 1 }
+            assert frames < 20 && !is_loading(next) && next.row_ids() == ["a"] && next.requests.is_empty()
+        }
+    }
+}
+
 test "a full store keeps the tasks on screen and syncs them at the next launch" {
     provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
         let disk = harness.Disk { store: small_kv(700, [("account/offset", "+06:00")]), secrets: new_disk().secrets.clone() }

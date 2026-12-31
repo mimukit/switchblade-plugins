@@ -56,6 +56,7 @@ A task without date words is due today. A month name alone stays in the title. T
 | `⌘↵` | Add the task and keep the window open. Change the text to add another one. |
 | `⇥` | Complete the `~list` or `#tag` at the end of the line |
 | `⌘⇧D` | Keep the date words in the title of this task |
+| `⌘⇧X` | Dismiss a task that was not added. On its row, `⇥` puts the text back and `↵` tries again. |
 | `⌘R` | Get the lists and tags again |
 | `⌘⇧U` | Open the TickTick account |
 

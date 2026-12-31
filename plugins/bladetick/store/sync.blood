@@ -281,7 +281,13 @@ priv fn read_list_names(mut s: State, keeps_tasks: bool) needs { plugin.Store } 
 /// that no longer exists loses its cache.
 priv fn merge_lists(mut s: State) needs { plugin.Store } {
     let names: Vec<bladetick.store.TickList> = [bladetick.store.inbox()]
-    for list in s.lists.lists { if !list.closed { names.push(list.clone()) } }
+    // An ID names one list in the cache, so a second list with it would never load.
+    let taken = id_set([bladetick.store.INBOX_ID])
+    for list in s.lists.lists {
+        if list.closed || taken.contains(list.id) { continue }
+        taken.insert(list.id.clone(), true)
+        names.push(list.clone())
+    }
     let old = std.mem.replace(mut s.tasks.lists, [])
     let known: std.Map<str, u64> = std.Map.new<str, u64>()
     let slots: Vec<Option<TaskList>> = []
@@ -399,14 +405,18 @@ priv fn start_full_sync(mut s: State) needs { plugin.Http } {
 
 /// Sync what is old, what has no cache, and what an interrupted write has marked.
 pub fn start_due_sync(mut s: State) needs { plugin.Http, std.sys.Clock } {
-    if is_syncing(s) || is_reading_cache(s.tasks) || !s.tasks.keeps_tasks { return }
+    if s.tasks.sync_all || is_reading_cache(s.tasks) || !s.tasks.keeps_tasks { return }
     let now = clock_ms()
     if s.lists.is_old(now) { start_full_sync(mut s); return }
-    // The queue is empty, and 175 lists have too many pairs to look for each one in it.
+    // The sync of some lists can run already. 175 lists have too many pairs to look for each one in it.
+    let running = is_syncing(s)
+    let busy = id_set(s.tasks.queue)
+    for reply in s.tasks.replies { busy.insert(reply.list_id.clone(), true) }
+    for p in s.pending { if p.work is .SyncTasks { list_id, .. } { busy.insert(list_id.clone(), true) } }
     for list in s.tasks.lists {
-        if bladetick.store.is_old_time(list.synced_ms, now) { s.tasks.queue.push(list.id.clone()) }
+        if bladetick.store.is_old_time(list.synced_ms, now) && !busy.contains(list.id) { s.tasks.queue.push(list.id.clone()) }
     }
-    start_marked(mut s)
+    if !running { start_marked(mut s) }
 }
 
 /// Queue the marked lists. A mark of an unknown list needs new lists first.
@@ -629,13 +639,8 @@ priv fn read_parts(mut list: TaskList, mut read: CacheRead) -> bool needs { plug
         if read.reader is .None {
             if left < PART_FUEL { return false }
             let reader = bladetick.store.open_part(read.list_id, read.head, read.part)
-            if reader is .None {
-                // The last write of this list was interrupted. Without a time, the list syncs now.
-                list.tasks = []
-                list.part_sizes = []
-                list.synced_ms = 0
-                return true
-            }
+            // The last write of this list was interrupted.
+            if reader is .None { list.forget_tasks(); return true }
             read.reader = move reader
             list.part_sizes.push(0)
             left = plugin.Budget.remaining()
@@ -654,9 +659,17 @@ priv fn read_parts(mut list: TaskList, mut read: CacheRead) -> bool needs { plug
                 .None => break,
             }
         }
+        if reader.is_damaged() { list.forget_tasks(); return true }
         read.part += 1
     }
     true
+}
+
+/// The stored list cannot be used. Without a time, the list syncs now.
+priv fn TaskList.forget_tasks(mut list: TaskList) {
+    list.tasks = []
+    list.part_sizes = []
+    list.synced_ms = 0
 }
 
 /// Read the first waiting reply. False when the fuel of this event ends first.
