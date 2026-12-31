@@ -5,6 +5,10 @@ priv const LISTS: str = "[{\"id\":\"p1\",\"name\":\"Home\"},{\"id\":\"p2\",\"nam
 priv const LIST_ROW: str = "{\"id\":\"6226ff9877acee87727f0001\",\"name\":\"Synthetic list\",\"color\":\"#F18181\",\"sortOrder\":-1099511627776,\"closed\":false,\"groupId\":\"6436176a47fd2e05f26e0001\",\"viewMode\":\"list\",\"kind\":\"TASK\",\"permission\":\"write\"}"
 priv const TASK_ROW: str = "{\"id\":\"63b7bebb91c0a54748050001\",\"projectId\":\"6226ff9877acee87727f0001\",\"title\":\"Synthetic task\",\"content\":\"\",\"desc\":\"\",\"isAllDay\":true,\"startDate\":\"2026-10-07T03:00:00+0000\",\"dueDate\":\"2026-10-07T03:00:00+0000\",\"timeZone\":\"UTC\",\"priority\":3,\"reminders\":[\"TRIGGER:P0DT9H0M0S\"],\"repeatFlag\":\"RRULE:FREQ=DAILY;INTERVAL=1\",\"tags\":[\"home\",\"bills\"],\"status\":0,\"kind\":\"TEXT\",\"items\":[{\"id\":\"1\",\"title\":\"One step\",\"status\":0,\"sortOrder\":1,\"isAllDay\":false}],\"sortOrder\":-1099511627776,\"createdTime\":\"2026-10-01T03:00:00+0000\",\"modifiedTime\":\"2026-10-01T03:00:00+0000\",\"etag\":\"abcd1234\"}"
 
+priv fn on_task_list(l: harness.Launcher) -> bool {
+    l.view is .List(list) && list.placeholder == "Filter Today"
+}
+
 test "the manifest grants exactly the capabilities in the plan" {
     provide { std.sys.Host } {
         assert harness.manifest_grants(manifest()) == plugin.Grants {
@@ -14,7 +18,10 @@ test "the manifest grants exactly the capabilities in the plan" {
             secrets: true,
             notify: true,
             open_schemes: ["https://"],
+            memory_mb: 48,
         }
+        // Switchblade ignores the key outside this section.
+        assert manifest().contains("[budget]\nmemory_mb = 48\n")
     }
 }
 
@@ -23,8 +30,8 @@ test "launch, draw, close" {
         let l = open_signed_in()
         assert l.trap == ""
         assert l.event_fuel > 0 && l.view_fuel > 0
-        assert l.row_ids() == ["account"]
-        assert l.selected_id() == "account"
+        assert on_task_list(l) && l.row_ids().is_empty()
+        assert l.requests.is_empty()
         let _ = l.close()
         assert l.view is .None
     }
@@ -60,7 +67,7 @@ test "a 200 reply signs in and shows the list count" {
         assert l.disk().secret("token") == .Some(TOKEN)
         assert l.disk().secrets.len() == 1
         l.press("escape")
-        assert l.row_ids() == ["account"]
+        assert on_task_list(l)
     }
 }
 
@@ -145,8 +152,8 @@ test "a new instance with the same stored secrets starts signed in" {
         first.submit([("token", TOKEN), ("offset", "+05:30")])
         first.reply(first.requests[0].id, 200, LISTS)
         let next = open(first.close())
-        assert next.row_ids() == ["account"]
-        assert next.requests.is_empty()
+        assert on_task_list(next)
+        assert next.requests[0].url == "https://api.ticktick.com/open/v1/project"
         next.press("cmd+shift+u")
         assert next.fact("Lists") == "3 lists"
         assert next.fact("UTC offset") == "+05:30"
@@ -178,7 +185,7 @@ test "cmd+shift+u opens Account with text in the search box, and Escape goes bac
         l.press("cmd+shift+u")
         assert l.fact("Lists") == "12 lists"
         l.press("escape")
-        assert l.row_ids() == ["account"]
+        assert on_task_list(l)
         assert l.query == "bank"
     }
 }
@@ -273,7 +280,7 @@ test "a failed write of the new token or its offset keeps the old account" {
             let lists = l.fact("Lists")
             l.press("enter")
             l.submit([("token", long_token.clone()), ("offset", "+07:00")])
-            l.reply(l.requests[0].id, 200, LISTS)
+            l.reply(l.requests[l.requests.len() - 1].id, 200, LISTS)
             assert l.trap == ""
             assert l.error() != ""
             assert l.disk().secret("token") == .Some(TOKEN)
@@ -282,7 +289,7 @@ test "a failed write of the new token or its offset keeps the old account" {
             l.press("escape")
             assert l.fact("UTC offset") == offset
             assert l.fact("Lists") == lists
-            assert open(l.close()).row_ids() == ["account"]
+            assert on_task_list(open(l.close()))
         }
     }
 }
@@ -309,7 +316,7 @@ test "an empty token on the form changes only the offset" {
         l.submit([("token", ""), ("offset", "+0545")])
         assert l.requests.is_empty()
         assert l.fact("UTC offset") == "+05:45"
-        assert open(l.close()).row_ids() == ["account"]
+        assert on_task_list(open(l.close()))
     }
 }
 

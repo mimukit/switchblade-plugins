@@ -1,0 +1,376 @@
+/// Which tasks the list shows: the Today view of TickTick, the text filter, the order, and the page.
+namespace bladetick
+
+/// The most rows that one draw has fuel for, see "List size" in the plan.
+pub const PAGE_ROWS: u64 = 50
+pub const MORE_ROW: str = "rows:next"
+pub const LESS_ROW: str = "rows:previous"
+/// The row of a list that did not sync is this and the list ID.
+pub const ERROR_ROW: str = "error:"
+priv const MAX_ERROR_ROWS: u64 = 5
+/// The filter reads this much of the text of a task, and this many words of the filter.
+priv const MAX_SEARCH_BYTES: u64 = 20_000
+priv const MAX_WORDS: u64 = 6
+/// Fuel to search a text for one word: a fixed part, and a part for each byte.
+priv const WORD_FUEL: u64 = 1_500
+priv const SEARCH_BYTE_FUEL: u64 = 3
+/// Fuel that the search must leave for the rows of the page.
+priv const PAGE_FUEL: u64 = 1_100_000
+/// Fuel to look at the dates of a task, and to sort one that is due.
+priv const DATE_FUEL: u64 = 400
+priv const DUE_FUEL: u64 = 2_400
+/// Fuel that the choice of the due tasks must leave for the search and the page.
+priv const SEARCH_FUEL: u64 = 2_000_000
+/// An event with this much fuel has enough for the due tasks of a large account.
+priv const FULL_FUEL: u64 = 4_400_000
+
+/// A copy of a task on the page or on the task screen, so that a draw never needs the lists.
+pub struct TaskCard {
+    pub task: bladetick.store.Task
+    pub list_name: str
+    pub overdue: bool
+    // What the row shows. A view has less than half the fuel of an event, so these are ready before it.
+    pub title: str
+    pub subtitle: str
+    pub due: str
+    pub repeats: bool
+}
+
+/// The place of a task that the view shows, with its sort keys. Integer keys keep the sort of 500 rows
+/// at a tenth of the fuel that a sort by text needs.
+@derive(Copy)
+struct Match {
+    /// Overdue first, then the due time, then the priority, then the first bytes of the title.
+    key: u64
+    /// The next bytes of the title.
+    title: u64
+    /// The end of the ID. Two tasks with the same one can be the same task.
+    tail: u64
+    list: u32
+    at: u32
+    overdue: bool
+}
+
+/// A word of the filter in the spellings that count as the same. The search ignores the case of ASCII
+/// letters itself, so only other letters need more than one spelling.
+priv struct FilterWord {
+    spellings: Vec<str>
+}
+
+priv fn filter_words(text: str) -> Vec<FilterWord> {
+    let out: Vec<FilterWord> = []
+    for word in std.text.split_whitespace(text) {
+        if out.len() == MAX_WORDS { break }
+        let spellings: Vec<str> = [word.clone()]
+        for b in std.bytes.of_str(word) {
+            if b >= 128 {
+                let low = std.text.lower(word)
+                let up = std.text.upper(word)
+                let first = std.text.floor_char_boundary(up, std.num.min(up.len(), first_char_len(up)))
+                let rest = std.text.lower(up[first..up.len()])
+                spellings.push("${up[0..first]}$rest")
+                spellings.push(low)
+                spellings.push(up)
+                break
+            }
+        }
+        out.push(FilterWord { spellings })
+    }
+    out
+}
+
+priv fn first_char_len(text: str) -> u64 {
+    let at: u64 = 1
+    while at < text.len() && !std.text.is_char_boundary(text, at) { at += 1 }
+    at
+}
+
+priv fn has_word(text: str, word: FilterWord) -> bool {
+    for spelling in word.spellings { if (try std.text.find_fold_from(text, spelling, 0)) is .Ok(_) { return true } }
+    false
+}
+
+/// The days that a task covers: its first day and its due day. None for a task without a date.
+pub fn task_days(all_day: bool, start: Option<i64>, due: Option<i64>, offset_min: i64) -> Option<(i64, i64)> {
+    let last = due ?? start ?? return .None
+    let first = start ?? last
+    if all_day { return .Some((bladetick.dates.all_day_of(first, offset_min), bladetick.dates.all_day_of(last, offset_min))) }
+    .Some((bladetick.dates.day_of(first + offset_min), bladetick.dates.day_of(last + offset_min)))
+}
+
+/// Work out the matches and the rows of the current page. The selection stays on its task. When the
+/// task is gone, it goes to the row that has taken its place.
+///
+/// The filter can need more fuel than one event has. It goes through the tasks in the order of the rows,
+/// so a part of the result is always the start of the whole result, and its first row never changes.
+/// False means that the rest needs another event.
+pub fn refresh_rows(mut s: State) -> bool needs { std.sys.Clock, plugin.Budget } {
+    let offset = s.account.offset_min ?? 0
+    s.tasks.today = bladetick.dates.day_of(bladetick.dates.local_minute(clock_ms(), offset))
+    let text = filter_text(s)
+    if text != s.tasks.filter {
+        s.tasks.filter = text
+        s.tasks.filter_number += 1
+    }
+    let budget = plugin.Budget.remaining()
+    let (found, all) = find_due(s.tasks, offset, if budget > SEARCH_FUEL { budget - SEARCH_FUEL } else { 0 })
+    if !all && budget < FULL_FUEL { return false }
+    s.tasks.too_many = !all
+    // Both sorts keep the order of equal rows.
+    std.sort.sort_by_key(mut found, |m| m.title)
+    std.sort.sort_by_key(mut found, |m| m.key)
+    let whole = s.tasks.filter.is_empty() || keep_matches(mut s.tasks, mut found)
+    let place = find_selected(s.tasks, found)
+    // The selected task can be in the part that is not searched yet. Then the old rows stay.
+    if !whole && !s.tasks.selected.is_empty() && place is .None { return false }
+    place_page(mut s.tasks, place, found.len())
+
+    s.tasks.cards = []
+    let from = s.tasks.page * PAGE_ROWS
+    for i in from..std.num.max(from, std.num.min(from + PAGE_ROWS, found.len())) {
+        s.tasks.cards.push(card_of(s.tasks, found[i].list.to_u64(), found[i].at.to_u64(), found[i].overdue, offset))
+    }
+    place_row(mut s.tasks, place is .Some(_))
+    refresh_open_task(mut s.tasks, offset)
+    whole
+}
+
+/// Drop the tasks that do not hold every word of the filter. A task remembers the answer, so a later
+/// call searches new tasks only. False when the fuel of this event ends first: `found` then holds the
+/// matches up to that place.
+priv fn keep_matches(mut t: TaskState, mut found: Vec<Match>) -> bool needs { plugin.Budget } {
+    let words = filter_words(t.filter)
+    let left: Vec<Vec<FilterWord>> = []
+    for list in t.lists {
+        let rest: Vec<FilterWord> = []
+        for word in words { if !has_word(list.name, word) { rest.push(word.clone()) } }
+        left.push(rest)
+    }
+    let budget = plugin.Budget.remaining()
+    let limit = if budget > PAGE_FUEL { budget - PAGE_FUEL } else { 0 }
+    let spent: u64 = 0
+    let kept: Vec<Match> = []
+    let whole = true
+    for m in found {
+        let i = m.list.to_u64()
+        let j = m.at.to_u64()
+        spent += 300
+        if t.lists[i].tasks[j].filter_number != t.filter_number {
+            if spent > limit { whole = false; break }
+            let hit = has_words(t.lists[i].tasks[j], left[i], mut spent)
+            t.lists[i].tasks[j].filter_number = t.filter_number
+            t.lists[i].tasks[j].filter_hit = hit
+        }
+        if t.lists[i].tasks[j].filter_hit { kept.push(m) }
+    }
+    found = move kept
+    whole
+}
+
+/// True when the title, tags, checklist and notes of a task hold every word.
+priv fn has_words(task: bladetick.store.Task, words: Vec<FilterWord>, mut spent: u64) -> bool {
+    let end = std.text.floor_char_boundary(task.raw, std.num.min(task.raw.len(), task.text_at + MAX_SEARCH_BYTES))
+    let text = task.raw[task.text_at..end]
+    for word in words {
+        spent += word.spellings.len() * (WORD_FUEL + text.len() * SEARCH_BYTE_FUEL)
+        if !has_word(text, word) { return false }
+    }
+    true
+}
+
+/// The text in the search box, unless Add Task has left it there.
+priv fn filter_text(s: State) -> str { if has_left_text(s) { "" } else { s.query.clone() } }
+
+pub fn has_left_text(s: State) -> bool { !s.query.is_empty() && s.query == s.tasks.left_text }
+
+/// Up to 8 bytes of `text` as a number that sorts like the text, with ASCII letters in lower case.
+priv fn text_key(text: str, from: u64, to: u64, count: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..count {
+        let at = from + i
+        out = (out << 8) | (if at < to { std.text.ascii_lower(text.byte(at)).to_u64() } else { 0 })
+    }
+    out
+}
+
+priv fn match_of(task: bladetick.store.Task, overdue: bool, list: u64, at: u64) -> Match {
+    let minute = std.num.clamp(task.due ?? task.start ?? 0, 0, (1i64 << 26) - 1).to_u64()
+    let end = std.text.find_byte_in(task.raw, task.text_at, task.raw.len(), 0x1f)
+    Match {
+        key: (if overdue { 0u64 } else { 1u64 << 63 }) | (minute << 36) | ((5 - std.num.min(task.priority, 5)) << 32) | text_key(task.raw, task.text_at, end, 4),
+        title: text_key(task.raw, task.text_at + 4, end, 8),
+        tail: text_key(task.id, if task.id.len() > 8 { task.id.len() - 8 } else { 0 }, task.id.len(), 8),
+        list: list.to_u32(), at: at.to_u32(), overdue,
+    }
+}
+
+/// The open tasks that are overdue or that cover today. False when `limit` fuel is not enough for all.
+priv fn find_due(t: TaskState, offset_min: i64, limit: u64) -> (Vec<Match>, bool) {
+    let out: Vec<Match> = []
+    let spent: u64 = 0
+    for i in 0..t.lists.len() {
+        for j in 0..t.lists[i].tasks.len() {
+            spent += DATE_FUEL
+            if spent > limit { return (drop_copies(t, move out), false) }
+            let task = t.lists[i].tasks[j]
+            let (first, last) = task_days(task.all_day, task.start, task.due, offset_min) ?? continue
+            let overdue = last < t.today
+            if !overdue && first > t.today { continue }
+            spent += DUE_FUEL
+            out.push(match_of(task, overdue, i, j))
+        }
+    }
+    (drop_copies(t, move out), true)
+}
+
+/// A task that moved to another list is in two lists until both are synced. Keep the one from the
+/// newer list, because two rows with one ID would select each other.
+priv fn drop_copies(t: TaskState, move all: Vec<Match>) -> Vec<Match> {
+    let tails: Vec<u64> = Vec.with_capacity<u64>(all.len())
+    for m in all { tails.push(m.tail) }
+    tails.sort()
+    let same = false
+    for i in 1..std.num.max(1, tails.len()) { if tails[i] == tails[i - 1] { same = true; break } }
+    if !same { return move all }
+    let places: std.Map<str, u64> = std.Map.new<str, u64>()
+    let out: Vec<Match> = []
+    for m in all {
+        let id = t.lists[m.list.to_u64()].tasks[m.at.to_u64()].id.clone()
+        match places.lookup(id) {
+            .Some(i) => if t.lists[out[i].list.to_u64()].synced_ms < t.lists[m.list.to_u64()].synced_ms { out[i] = m },
+            .None => { places.insert(id, out.len()); out.push(m) },
+        }
+    }
+    out
+}
+
+priv fn card_of(t: TaskState, list: u64, at: u64, overdue: bool, offset_min: i64) -> TaskCard {
+    let task = t.lists[list].tasks[at].clone()
+    let list_name = t.lists[list].name.clone()
+    TaskCard {
+        title: bladetick.store.cut(title_of(task), MAX_ROW_TITLE),
+        subtitle: bladetick.store.cut(row_subtitle(task, list_name), MAX_ROW_SUBTITLE),
+        due: due_label(task, offset_min, t.today),
+        repeats: task.repeats(),
+        task, list_name, overdue,
+    }
+}
+
+/// The card of a task that is in memory, matched or not.
+pub fn find_card(t: TaskState, task_id: str, offset_min: i64) -> Option<TaskCard> {
+    let (i, j) = find_task(t, task_id) ?? return .None
+    let task = t.lists[i].tasks[j]
+    let overdue = match task_days(task.all_day, task.start, task.due, offset_min) { .Some((_, last)) => last < t.today, .None => false }
+    .Some(card_of(t, i, j, overdue, offset_min))
+}
+
+/// Keep the task screen up to date. When the task is gone, its last state stays on screen.
+priv fn refresh_open_task(mut t: TaskState, offset_min: i64) {
+    let id = match t.open { .Some(card) => card.task.id.clone(), .None => return }
+    match find_card(t, id, offset_min) {
+        .Some(card) => { t.open = .Some(card); t.open_gone = false },
+        .None => t.open_gone = true,
+    }
+}
+
+// --- Selection ---
+
+/// The IDs of the rows on the page, in drawing order.
+priv fn page_ids(t: TaskState) -> Vec<str> {
+    let out: Vec<str> = []
+    for card in t.cards { out.push(card.task.id.clone()) }
+    if (t.page + 1) * PAGE_ROWS < t.match_count { out.push(MORE_ROW.clone()) }
+    if t.page > 0 { out.push(LESS_ROW.clone()) }
+    for row in error_rows(t) { out.push(row.id.clone()) }
+    out
+}
+
+pub struct ErrorRow {
+    pub id: str
+    pub title: str
+    pub reason: str
+}
+
+/// One row for each list that did not sync.
+pub fn error_rows(t: TaskState) -> Vec<ErrorRow> {
+    let out: Vec<ErrorRow> = []
+    if !t.sync_error.is_empty() { out.push(ErrorRow { id: ERROR_ROW, title: "The lists did not sync", reason: t.sync_error.clone() }) }
+    if t.too_many { out.push(ErrorRow { id: "${ERROR_ROW}many", title: "Too many tasks for one list", reason: "Some due tasks are only in TickTick." }) }
+    let more: u64 = 0
+    for list in t.lists {
+        if list.error.is_empty() { continue }
+        if out.len() == MAX_ERROR_ROWS { more += 1; continue }
+        out.push(ErrorRow { id: "$ERROR_ROW${list.id}", title: "“${list.name}” did not sync", reason: list.error.clone() })
+    }
+    if more > 0 { out[out.len() - 1].title.push(", and ${counted(more, "more list")}") }
+    out
+}
+
+priv fn is_task_row(id: str) -> bool { !id.is_empty() && !id.starts_with(ERROR_ROW) && id != MORE_ROW && id != LESS_ROW }
+
+/// The place of the selected task in the matches.
+priv fn find_selected(t: TaskState, found: Vec<Match>) -> Option<u64> {
+    // The cache is still on its way, so a task that sorts first can come later.
+    if !t.touched || !is_task_row(t.selected) { return .None }
+    for i in 0..found.len() {
+        if t.lists[found[i].list.to_u64()].tasks[found[i].at.to_u64()].id == t.selected { return .Some(i) }
+    }
+    .None
+}
+
+/// Turn to the page of the selected task. A page that is gone gives way to the last one.
+priv fn place_page(mut t: TaskState, place: Option<u64>, count: u64) {
+    t.match_count = count
+    if !t.touched {
+        t.position = 0
+        if !is_reading_cache(t) { t.touched = true }
+    }
+    let last_page = if count == 0 { 0 } else { (count - 1) / PAGE_ROWS }
+    if place is .Some(i) {
+        t.page = i / PAGE_ROWS
+        t.position = i % PAGE_ROWS
+    } else if t.page > last_page {
+        t.page = last_page
+        t.position = PAGE_ROWS
+    }
+}
+
+/// Select a row of the page, after `cards` has its tasks. When the selected task is gone, the next one
+/// has its place now, and at the end of the list the one before it is selected.
+priv fn place_row(mut t: TaskState, found: bool) {
+    let ids = page_ids(t)
+    if !found && !is_task_row(t.selected) {
+        for i in 0..ids.len() { if ids[i] == t.selected { t.position = i; return } }
+    }
+    let last = if t.cards.is_empty() { 0 } else { t.cards.len() - 1 }
+    if t.position > last { t.position = last }
+    t.selected = if ids.is_empty() { "" } else { ids[t.position].clone() }
+}
+
+/// The user has moved to a row.
+pub fn select_row(mut t: TaskState, id: str) {
+    t.selected = id.clone()
+    t.touched = true
+    let ids = page_ids(t)
+    for i in 0..ids.len() { if ids[i] == id { t.position = i } }
+}
+
+/// Switchblade moves to the first row after typing and sends no Select event.
+pub fn select_first(mut t: TaskState) {
+    t.selected = ""
+    t.position = 0
+    t.page = 0
+    t.touched = true
+    t.stale = true
+}
+
+/// Show the next or the previous page from its first row.
+pub fn turn_page(mut t: TaskState, forward: bool) {
+    let page = if forward { t.page + 1 } else if t.page > 0 { t.page - 1 } else { 0 }
+    if page * PAGE_ROWS >= t.match_count { return }
+    t.page = page
+    t.position = 0
+    t.selected = ""
+    t.touched = true
+    t.stale = true
+}

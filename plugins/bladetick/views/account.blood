@@ -127,6 +127,7 @@ pub fn finish_token_check(
             drop_new_token()
             if saved is .Err(error) {
                 s.form.error = error.message("Could not save the token.")
+                if s.account.is_ready() { open_root(mut s) }
                 return
             }
             s.form = SignInForm {}
@@ -194,14 +195,16 @@ pub fn finish_count(mut s: State, result: Result<plugin.HttpResponse, plugin.Err
 }
 
 /// Delete the token, the offset and the whole cache, then show the sign-in form.
-pub fn sign_out(mut s: State) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify } {
+pub fn sign_out(mut s: State) needs { plugin.Http, plugin.Store, plugin.Secrets, plugin.Notify, std.sys.Clock } {
     drop_all_pending(mut s)
     let failure = (try delete_account()).err()
     load_account(mut s)
     if failure is .Some(error) {
         let message = error.message("Could not delete the stored account.")
         s.account.error = message.clone()
-        if !s.account.is_ready() {
+        if s.account.is_ready() {
+            open_root(mut s)
+        } else {
             show_above_root(mut s, .SignIn)
             s.form.error = message
         }

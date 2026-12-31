@@ -15,6 +15,9 @@ secrets = true
 notify = true
 open = ["https://"]
 
+[budget]
+memory_mb = 48
+
 [[commands]]
 name = "tasks"
 title = "Tasks"

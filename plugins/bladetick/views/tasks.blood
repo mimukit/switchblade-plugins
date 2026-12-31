@@ -1,18 +1,195 @@
-/// The task list. It is one fixed row until the sync exists.
+/// The task list: Overdue and Today, with a details panel.
 namespace bladetick
 
-pub const ACCOUNT_ROW: str = "account"
+/// The most bytes of the notes and the checklist in the details panel, which shares its fuel with the
+/// rows, and on the task screen. Drawing costs about 30 fuel for each byte.
+priv const PANEL_BYTES: u64 = 4_000
+pub const SCREEN_BYTES: u64 = 30_000
+priv const MAX_TAGS: u64 = 10
+pub const MAX_ROW_TITLE: u64 = 120
+pub const MAX_ROW_SUBTITLE: u64 = 80
+
+priv fn list_actions(s: State) -> Vec<plugin.Action> {
+    let out: Vec<plugin.Action> = [plugin.action("new-task", "Add Task", icon: "plus", shortcut: "cmd+n")]
+    push_undo(s, mut out)
+    out.push(plugin.action("details", if s.tasks.show_detail { "Hide Details" } else { "Show Details" }, icon: "doc.text", shortcut: "cmd+i"))
+    out.push(plugin.action("refresh", "Refresh List", icon: "list.bullet", shortcut: "cmd+r"))
+    out.push(plugin.action("sync", "Sync Now", icon: "arrow.clockwise", shortcut: "cmd+shift+r"))
+    out.push(plugin.action("account", "Open Account", icon: "person.crop.circle.fill", shortcut: "cmd+shift+u"))
+    out
+}
+
+priv fn push_undo(s: State, mut out: Vec<plugin.Action>) {
+    if s.tasks.undo.is_empty() { return }
+    out.push(plugin.action("undo", "Undo Complete", icon: "arrow.counterclockwise", shortcut: "cmd+z"))
+}
 
 priv fn tasks_view(s: State) -> plugin.View {
-    let open = plugin.action("account", "Open Account", icon: "person.crop.circle", shortcut: "cmd+shift+u")
-    plugin.list(
-        placeholder: "Filter tasks…",
-        selected: .Some(s.selected.clone()),
-        items: [plugin.item(ACCOUNT_ROW, "Signed in to TickTick",
-            subtitle: list_count_text(s.account),
-            icon: "checkmark.circle",
-            tint: "green",
-            actions: [open.clone()])],
-        actions: [open.clone()],
-    )
+    let sections: Vec<plugin.Section> = []
+    for overdue in [true, false] {
+        let rows: Vec<plugin.ListItem> = []
+        for card in s.tasks.cards { if card.overdue == overdue { rows.push(task_row(s, card)) } }
+        if !rows.is_empty() { sections.push(plugin.Section { title: if overdue { "Overdue" } else { "Today" }, items: move rows }) }
+    }
+    let pages = page_rows(s.tasks)
+    if !pages.is_empty() { sections.push(plugin.Section { title: "", items: move pages }) }
+    let errors: Vec<plugin.ListItem> = []
+    for row in error_rows(s.tasks) {
+        errors.push(plugin.item(row.id, row.title, subtitle: row.reason.clone(), icon: "exclamationmark.triangle.fill", tint: "red",
+            actions: [plugin.action("retry", "Try Again", icon: "arrow.clockwise")]))
+    }
+    if !errors.is_empty() { sections.push(plugin.Section { title: "Not Synced", items: move errors }) }
+    // `plugin.list` copies every row again, which costs a third of the fuel of a view.
+    .List(plugin.ListView {
+        placeholder: "Filter Today",
+        filter: .Plugin,
+        loading: is_busy(s),
+        error: s.tasks.error.clone(),
+        selected: .Some(s.tasks.selected.clone()),
+        sections: move sections,
+        empty: .Some(empty_state(s)),
+        show_detail: s.tasks.show_detail && !s.tasks.cards.is_empty(),
+        actions: list_actions(s),
+    })
+}
+
+priv fn is_busy(s: State) -> bool { is_syncing(s) || is_reading_cache(s.tasks) || !s.tasks.writes.is_empty() || s.tasks.stale }
+
+priv fn empty_state(s: State) -> plugin.EmptyState {
+    if !filter_text(s).is_empty() {
+        return plugin.empty("No task matches", icon: "magnifyingglass", message: "The filter looks in Overdue and Today.")
+    }
+    let has_data = false
+    for list in s.tasks.lists { if list.synced_ms != 0 { has_data = true } }
+    if has_data {
+        plugin.empty("Nothing in Today", icon: "checkmark.circle", message: "Press ⌘N to add a task.")
+    } else {
+        plugin.empty("No data yet", icon: "arrow.clockwise", message: "Press ⌘⇧R to sync.")
+    }
+}
+
+/// The rows that turn the page.
+priv fn page_rows(t: TaskState) -> Vec<plugin.ListItem> {
+    let out: Vec<plugin.ListItem> = []
+    let shown = (t.page + 1) * PAGE_ROWS
+    if shown < t.match_count {
+        out.push(plugin.item(MORE_ROW, "Show More", subtitle: "${counted(t.match_count - shown, "more task")}", icon: "arrow.down.circle", tint: "gray",
+            actions: [plugin.action("next-page", "Show More", icon: "arrow.down.circle")]))
+    }
+    if t.page > 0 {
+        out.push(plugin.item(LESS_ROW, "Show Previous", subtitle: counted(t.page * PAGE_ROWS, "earlier task"), icon: "arrow.counterclockwise.circle", tint: "gray",
+            actions: [plugin.action("previous-page", "Show Previous", icon: "arrow.counterclockwise.circle")]))
+    }
+    out
+}
+
+/// Only the selected row has every action and the details, see "Row actions" in the plan.
+priv fn task_row(s: State, card: TaskCard) -> plugin.ListItem {
+    let selected = s.tasks.selected == card.task.id
+    let actions: Vec<plugin.Action> = [plugin.action("open", "Open Task", icon: if selected { "doc.text" } else { "" })]
+    let detail_md: str = ""
+    let metadata: Vec<plugin.MetaRow> = []
+    if selected {
+        actions.push(complete_action())
+        push_task_actions(mut actions)
+        if s.tasks.show_detail {
+            let fields = card.task.fields()
+            detail_md = "## ${bladetick.store.cut(title_of(card.task), MAX_ROW_TITLE * 4)}\n\n${task_markdown(fields, PANEL_BYTES)}"
+            metadata = task_facts(card, fields, s)
+        }
+    }
+    plugin.ListItem {
+        id: card.task.id.clone(),
+        title: card.title.clone(),
+        subtitle: card.subtitle.clone(),
+        icon: "circle.fill",
+        tint: priority_tint(card.task.priority),
+        accessory: card.due.clone(),
+        accessory_icon: if card.repeats { "arrow.triangle.2.circlepath" } else { "" },
+        detail_md,
+        metadata,
+        actions,
+    }
+}
+
+priv fn complete_action() -> plugin.Action {
+    plugin.action("complete", "Complete", icon: "checkmark.circle", shortcut: "cmd+enter")
+}
+
+priv fn push_task_actions(mut out: Vec<plugin.Action>) {
+    out.push(plugin.action("open-web", "Open in TickTick Web", icon: "safari", shortcut: "cmd+o"))
+    out.push(plugin.action("copy-title", "Copy Title", icon: "doc.on.doc", shortcut: "cmd+shift+."))
+}
+
+pub fn title_of(task: bladetick.store.Task) -> str {
+    let title = task.title()
+    if title.is_empty() { "Untitled" } else { title }
+}
+
+priv fn priority_tint(priority: u64) -> str {
+    match priority { 5 => "red", 3 => "yellow", 1 => "blue", _ => "gray" }
+}
+
+/// "Work · 1/3 · #home #bills"
+pub fn row_subtitle(task: bladetick.store.Task, list_name: str) -> str {
+    let parts: Vec<str> = [list_name.clone()]
+    let progress = task.progress()
+    if !progress.is_empty() { parts.push(progress) }
+    let tags = std.text.join(task.first_tags(2), " ")
+    if !tags.is_empty() { parts.push(tags) }
+    std.text.join(parts, " · ")
+}
+
+/// "Yesterday", "Today 3:00 PM" or "Oct 5 to Tomorrow", or "" for a task without a date.
+pub fn due_label(task: bladetick.store.Task, offset: i64, today: i64) -> str {
+    let due = task.due ?? task.start ?? return ""
+    let start = task.start ?? due
+    if start == due { return time_label(due, task.all_day, offset, today) }
+    "${time_label(start, task.all_day, offset, today)} to ${time_label(due, task.all_day, offset, today)}"
+}
+
+priv fn time_label(utc_min: i64, all_day: bool, offset_min: i64, today: i64) -> str {
+    if all_day { return bladetick.dates.day_label(bladetick.dates.all_day_of(utc_min, offset_min), today) }
+    let local = utc_min + offset_min
+    "${bladetick.dates.day_label(bladetick.dates.day_of(local), today)} ${bladetick.dates.time_label(local)}"
+}
+
+/// The notes and the checklist, at most about `limit` bytes.
+pub fn task_markdown(task: bladetick.store.TaskFields, limit: u64) -> str {
+    let out = bladetick.store.cut(task.notes, limit)
+    if out.len() < task.notes.len() { out.push("\n\n*The rest of the notes is on the task screen.*") }
+    if !task.items.is_empty() && !out.is_empty() { out.push("\n\n") }
+    let end = out.len() + limit
+    for i in 0..task.items.len() {
+        if out.len() + task.items[i].title.len() > end {
+            out.push("\n*${counted(task.items.len() - i, "more item")} in TickTick.*")
+            break
+        }
+        out.push(if task.items[i].done { "- ✓ " } else { "- ○ " })
+        out.push(std.text.replace(task.items[i].title, "\n", " "))
+        out.push("\n")
+    }
+    out
+}
+
+/// Every other field of the task.
+pub fn task_facts(card: TaskCard, task: bladetick.store.TaskFields, s: State) -> Vec<plugin.MetaRow> {
+    let offset = s.account.offset_min ?? 0
+    let due = card.due.clone()
+    let out: Vec<plugin.MetaRow> = [
+        plugin.meta("List", card.list_name),
+        plugin.meta("Date", if due.is_empty() { "No date" } else if card.overdue { "$due (overdue)" } else { due.clone() }),
+        plugin.meta("Priority", bladetick.parse.priority_label(task.priority.to_i64())),
+    ]
+    if !task.repeat.is_empty() { out.push(plugin.meta("Repeat", bladetick.store.cut(std.text.replace(task.repeat, "RRULE:", ""), MAX_ROW_TITLE))) }
+    if !task.reminders.is_empty() {
+        let labels: Vec<str> = []
+        for reminder in task.reminders { labels.push(bladetick.dates.reminder_label(reminder)) }
+        out.push(plugin.meta("Reminders", std.text.join(labels, ", ")))
+    }
+    if !task.tags.is_empty() { out.push(plugin.meta_tags("Tags", card.task.first_tags(MAX_TAGS))) }
+    if !task.items.is_empty() { out.push(plugin.meta("Checklist", card.task.progress())) }
+    if task.created is .Some(at) { out.push(plugin.meta("Created", time_label(at, false, offset, s.tasks.today))) }
+    if task.modified is .Some(at) { out.push(plugin.meta("Updated", time_label(at, false, offset, s.tasks.today))) }
+    out
 }

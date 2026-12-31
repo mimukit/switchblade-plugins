@@ -1,7 +1,7 @@
 /// The lists and tags of the account, as the plugin keeps them between two launches.
 ///
-/// They share one key, so that one write updates them. The task sync adds its own time to
-/// `ListCache`: `synced_ms` covers the lists and tags only.
+/// They share one key, so that one write updates them. `synced_ms` covers the lists and tags only. The
+/// tasks of each list have their own key and their own time, see `tasks.blood`.
 namespace bladetick.store
 
 pub const LISTS_KEY: str = "cache/lists"
@@ -34,7 +34,11 @@ pub struct ListCache {
 /// True when the lists are missing or old. A time in the future counts as old, because the clock of the
 /// Mac has changed.
 pub fn ListCache.is_old(cache: ListCache, now_ms: i64) -> bool {
-    cache.synced_ms == 0 || now_ms - cache.synced_ms > MAX_AGE_MS || cache.synced_ms > now_ms
+    is_old_time(cache.synced_ms, now_ms)
+}
+
+pub fn is_old_time(synced_ms: i64, now_ms: i64) -> bool {
+    synced_ms == 0 || now_ms - synced_ms > MAX_AGE_MS || synced_ms > now_ms
 }
 
 /// The stored lists, or an empty cache when there is none that this version can read.

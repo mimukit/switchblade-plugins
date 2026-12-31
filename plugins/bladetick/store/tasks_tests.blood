@@ -1,0 +1,56 @@
+namespace bladetick.store
+
+priv fn sample() -> TaskFields {
+    TaskFields {
+        id: "t1", project_id: "p1", priority: 5, all_day: true, start: .Some(-60), due: .Some(29_856_960),
+        repeat: "RRULE:FREQ=DAILY", reminders: ["TRIGGER:PT0S", "TRIGGER:-PT30M"], created: .Some(1), modified: .None,
+        title: "Pay rent", tags: ["home", "money"],
+        items: [CheckItem { title: "Outline", done: true }, CheckItem { title: "Draft" }],
+        notes: "Two\nlines",
+    }
+}
+
+test "a task record keeps every field" {
+    let task = read_task(encode_task(sample())) ?? { assert false; return }
+    assert task.id == "t1" && task.priority == 5 && task.all_day
+    assert task.start == .Some(-60) && task.due == .Some(29_856_960)
+    assert task.title() == "Pay rent" && task.project_id() == "p1" && task.repeats() && task.progress() == "1/2"
+    assert task.first_tags(1) == ["home"] && task.first_tags(9) == ["home", "money"]
+    assert task.fields() == sample()
+    let empty = TaskFields { id: "t2", title: "" }
+    let read = read_task(encode_task(empty)) ?? { assert false; return }
+    assert read.fields() == empty
+    assert read.title() == "" && read.progress() == "" && !read.repeats() && read.first_tags(2).is_empty()
+    assert read_task("t1\u{1f}p1") is .None
+}
+
+test "a stored part gives its tasks back, and a part of another write gives nothing" {
+    let first = read_task(encode_task(sample())) ?? { assert false; return }
+    let second = read_task(encode_task(TaskFields { id: "t2", title: "Two" })) ?? { assert false; return }
+    second.part = 1
+    let head = ListHead { synced_ms: 1_234, parts: 2 }
+    assert read_head(encode_head(head)) == .Some(head)
+    let text = (try encode_part(1_234, 1, [first.clone(), second.clone()]).to_str()).ok() ?? ""
+    assert read_part(text.clone(), ListHead { synced_ms: 1_235, parts: 2 }, 1) is .None
+    let reader = read_part(text, head, 1) ?? { assert false; return }
+    assert reader.next() == .Some(second)
+    assert reader.next() is .None
+    assert read_part("", head, 0) is .None
+    for bad in ["", "[]", "2\u{1f}5\u{1f}1", "1\u{1f}x\u{1f}1"] { assert read_head(bad) is .None }
+}
+
+test "a long task is cut to a record that one event can write" {
+    let long = std.text.repeat("é", 50_000)
+    let items: Vec<CheckItem> = []
+    for _ in 0..5_000 { items.push(CheckItem { title: "A checklist item" }) }
+    let task = TaskFields { id: "t1", title: long.clone(), notes: long.clone(), repeat: long.clone(), tags: [long.clone()], items }.limited()
+    assert encode_task(task).len() < 50_000
+    assert task.notes.ends_with("*The rest of the notes is in TickTick.*")
+    assert !task.items.is_empty() && !task.title.is_empty()
+    assert sample().limited() == sample()
+}
+
+test "clean removes the characters that separate records" {
+    assert clean("a\u{1e}b\u{1f}c\u{1d}d\u{1}e\u{2}f") == "a b c d e f"
+    assert clean("two\nlines\té") == "two\nlines\té"
+}

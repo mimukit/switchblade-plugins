@@ -31,5 +31,5 @@ done < <(cd "$STAGE" && find plugins tests -name '*_tests.blood' -type f | sort)
 
 # The whole-plugin tests read plugin.wasm at run time, so a cached verdict can be wrong.
 cd "$STAGE"
-BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" --db "$STAGE/.blood/store" --format=tty test "${files[@]}"
+BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" --db "$STAGE/.blood/store" --format=tty test --release --timeout 120 "${files[@]}"
 echo "test.sh: passed"

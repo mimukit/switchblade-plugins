@@ -1,0 +1,1075 @@
+/// The Tasks command in the launcher model, with the real fuel limits. Today is Wednesday 7 October 2026,
+/// 16:00 at UTC+06:00.
+namespace bladetick_harness
+
+priv const API: str = "https://api.ticktick.com/open/v1"
+
+priv fn within_task_limits(l: harness.Launcher) -> bool {
+    l.trap == "" && l.event_fuel < 4_800_000 && l.view_fuel < 1_900_000
+}
+
+/// The paths of the open requests, in the order that the plugin sent them.
+priv fn paths(l: harness.Launcher) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in l.requests { out.push("${r.method} ${r.url[API.len()..r.url.len()]}") }
+    out
+}
+
+priv fn lists_json(ids: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for id in ids { out.push("{\"id\":\"$id\",\"name\":\"List $id\"}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// A disk with a fresh cache of these lists, each with its tasks as JSON.
+priv fn cached(lists: Vec<(str, Vec<str>)>) -> harness.Disk needs { std.sys.Fs, plugin.host.Entropy } {
+    let l = open_tasks(new_disk())
+    let ids: Vec<str> = []
+    for list in lists { if list.0 != "inbox" { ids.push(list.0.clone()) } }
+    let _ = answer(mut l, "/tag", 200, "[]")
+    let _ = answer(mut l, "/project", 200, lists_json(ids))
+    let inbox = "{}"
+    for list in lists {
+        if list.0 == "inbox" { inbox = data_json("inbox9", list.1) }
+    }
+    let _ = answer(mut l, "/inbox/data", 200, inbox)
+    for list in lists { let _ = answer(mut l, "/${list.0}/data", 200, data_json(list.0, list.1)) }
+    let _ = l.run_frames()
+    l.close()
+}
+
+/// Five tasks that are due today, in one list.
+priv fn five() -> harness.Disk needs { std.sys.Fs, plugin.host.Entropy } {
+    cached([("p1", [
+        task_json("a", "p1", "Alpha", 7), task_json("b", "p1", "Bravo", 7), task_json("c", "p1", "Charlie", 7),
+        task_json("d", "p1", "Delta", 7), task_json("e", "p1", "Echo", 7),
+    ])])
+}
+
+priv fn list_error(l: harness.Launcher, id: str) -> str {
+    match l.row("error:$id") { .Some(row) => "${row.title}: ${row.subtitle}", .None => "" }
+}
+
+priv fn is_loading(l: harness.Launcher) -> bool {
+    match l.view { .List(list) => list.loading, .Detail(detail) => detail.loading, _ => false }
+}
+
+// --- Sync ---
+
+test "a sync gets the lists first, then four lists at a time, and saves each one as it arrives" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(new_disk())
+        assert paths(l) == ["GET /project", "GET /tag"]
+        assert l.requests[0].header("Authorization") == "Bearer tp_synthetic_token_123"
+        assert is_loading(l)
+        assert answer(mut l, "/project", 200, "[{\"id\":\"p1\",\"name\":\"One\"},{\"id\":\"p2\",\"name\":\"Two\"},{\"id\":\"p3\",\"name\":\"Shut\",\"closed\":true},{\"id\":\"p4\",\"name\":\"Four\"},{\"id\":\"p5\",\"name\":\"Five\"}]")
+        // The tags still count as one of the four.
+        assert paths(l) == ["GET /tag", "GET /project/inbox/data", "GET /project/p1/data", "GET /project/p2/data"]
+        assert answer(mut l, "/tag", 200, "[]")
+        assert paths(l).len() == 4
+        assert answer(mut l, "/p2/data", 200, data_json("p2", [task_json("b", "p2", "Bravo", 7)]))
+        assert paths(l) == ["GET /project/inbox/data", "GET /project/p1/data", "GET /project/p4/data", "GET /project/p5/data"]
+        assert l.row_ids() == ["b"]
+        assert l.disk().store_value("cache/list/p2") is .Some(_) && l.disk().store_value("cache/list/p1") is .None
+        // A close in the middle of the sync keeps what has arrived.
+        assert open_tasks(l.disk()).row_ids() == ["b"]
+        assert answer(mut l, "/p1/data", 200, data_json("p1", [task_json("a", "p1", "Alpha", 7)]))
+        assert answer(mut l, "/p4/data", 200, "{}")
+        assert answer(mut l, "/p5/data", 200, data_json("p5", []))
+        assert answer(mut l, "/inbox/data", 200, data_json("inbox9", [task_json("i", "inbox9", "Inbox thing", 7)]))
+        assert l.requests.is_empty() && !is_loading(l)
+        assert l.row_ids() == ["a", "b", "i"]
+        assert l.row("i") is .Some(row) && row.subtitle == "Inbox"
+        assert l.toasts.is_empty()
+        assert within_task_limits(l)
+        let next = open_tasks(l.close())
+        assert next.requests.is_empty() && next.row_ids() == ["a", "b", "i"]
+    }
+}
+
+test "a fresh cache sends nothing, and an old one shows at once and then syncs" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let disk = five()
+        let l = launch_tasks(disk, ADD_NOW_MS + 9 * 60_000)
+        assert l.row_ids().len() == 5 && l.requests.is_empty() && !is_loading(l)
+        let old = launch_tasks(disk, ADD_NOW_MS + 11 * 60_000)
+        assert old.row_ids().len() == 5
+        assert paths(old) == ["GET /project", "GET /tag"] && is_loading(old)
+        // A window that opens again after a long time syncs too, and it moves on to the new day.
+        l.press("escape")
+        assert l.hidden
+        l.now_ms = ADD_NOW_MS + 24 * 60 * 60_000
+        l.show()
+        assert paths(l) == ["GET /project", "GET /tag"]
+        assert l.view is .List(list) && list.sections[0].title == "Overdue"
+    }
+}
+
+test "a failed list keeps its tasks and says so, and the other lists update" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let disk = cached([("p1", [task_json("a", "p1", "Alpha", 7)]), ("p2", [task_json("b", "p2", "Bravo", 7)])])
+        let l = open_tasks(disk)
+        l.press("cmd+shift+r")
+        assert answer(mut l, "/project", 200, lists_json(["p1", "p2"]))
+        assert answer(mut l, "/tag", 500, "")
+        assert answer(mut l, "/p1/data", 503, "")
+        assert answer(mut l, "/p2/data", 200, data_json("p2", [task_json("c", "p2", "Charlie", 7)]))
+        assert answer(mut l, "/inbox/data", 200, "{}")
+        assert l.row_ids() == ["a", "c", "error:p1"]
+        assert list_error(l, "p1").contains("List p1") && list_error(l, "p1").contains("HTTP 503")
+        assert l.toasts.is_empty()
+        assert open_tasks(l.disk()).row_ids() == ["a", "c"]
+        // Enter on the row tries that list again.
+        l.press("down")
+        l.press("down")
+        assert l.selected_id() == "error:p1"
+        l.press("enter")
+        assert paths(l) == ["GET /project/p1/data"]
+        assert answer(mut l, "/p1/data", 200, "{}")
+        assert l.row_ids() == ["c"] && l.selected_id() == "c"
+    }
+}
+
+test "a failed fetch of the lists keeps every task and shows one row" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("cmd+shift+r")
+        assert answer(mut l, "/project", 401, "")
+        assert answer(mut l, "/tag", 401, "")
+        assert l.row_ids().len() == 6 && list_error(l, "").contains("Token rejected")
+        assert l.requests.is_empty() && !is_loading(l)
+        l.press("cmd+shift+r")
+        assert paths(l) == ["GET /project", "GET /tag"] && list_error(l, "") == ""
+    }
+}
+
+test "a list that is gone loses its cache" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(cached([("p1", [task_json("a", "p1", "Alpha", 7)]), ("p2", [task_json("b", "p2", "Bravo", 7)])]))
+        assert l.disk().store_value("cache/part/p1/0") is .Some(_)
+        l.press("cmd+shift+r")
+        assert answer(mut l, "/project", 200, "[{\"id\":\"p1\",\"name\":\"One\",\"closed\":true},{\"id\":\"p2\",\"name\":\"Two\"}]")
+        assert l.row_ids() == ["b"]
+        assert !harness.kv_dump(l.disk().store).contains("/p1")
+    }
+}
+
+test "the Inbox has a second way when the first one fails" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(new_disk())
+        assert answer(mut l, "/project", 200, "[]")
+        assert answer(mut l, "/tag", 200, "[]")
+        assert answer(mut l, "/inbox/data", 404, "")
+        assert paths(l) == ["POST /task/undone"]
+        assert l.requests[0].body == "{\"projectIds\":[\"inbox\"],\"startDate\":\"2026-09-30T00:00:00.000+0600\",\"endDate\":\"2026-10-14T00:00:00.000+0600\"}"
+        assert answer(mut l, "/undone", 200, "[${task_json("i", "inbox9", "Inbox thing", 7)}]")
+        assert l.row_ids() == ["i"] && list_error(l, "inbox") == ""
+        l.press("cmd+shift+r")
+        assert answer(mut l, "/project", 200, "[]")
+        assert answer(mut l, "/tag", 200, "[]")
+        assert answer(mut l, "/inbox/data", 500, "")
+        assert answer(mut l, "/undone", 500, "")
+        assert l.row_ids() == ["i", "error:inbox"]
+    }
+}
+
+test "cmd+R sends nothing, and cmd+shift+R syncs and tells the result" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("cmd+r")
+        assert l.requests.is_empty() && l.row_ids().len() == 5
+        l.press("cmd+shift+r")
+        l.press("cmd+shift+r")
+        assert paths(l) == ["GET /project", "GET /tag"]
+        assert answer(mut l, "/project", 200, lists_json(["p1"]))
+        assert answer(mut l, "/tag", 200, "[]")
+        assert answer(mut l, "/inbox/data", 200, "{}")
+        assert answer(mut l, "/p1/data", 200, data_json("p1", [task_json("a", "p1", "Alpha", 7), task_json("z", "p1", "Later", 20)]))
+        assert l.toasts == ["Synced 2 lists, 2 tasks"]
+        assert l.row_ids() == ["a"]
+    }
+}
+
+// --- The view ---
+
+/// A JSON task with these times in UTC.
+priv fn timed_json(id: str, all_day: bool, start: str, due: str, priority: u64) -> str {
+    "{\"id\":\"$id\",\"projectId\":\"p1\",\"title\":\"Task $id\",\"isAllDay\":$all_day,\"startDate\":\"$start:00.000+0000\",\"dueDate\":\"$due:00.000+0000\",\"status\":0,\"priority\":$priority}"
+}
+
+test "Overdue and Today follow the UTC offset" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(cached([("p1", [
+            timed_json("tomorrow", false, "2026-10-07T18:00", "2026-10-07T18:00", 0),
+            timed_json("last-minute", false, "2026-10-07T17:59", "2026-10-07T17:59", 0),
+            timed_json("this-morning", false, "2026-10-06T18:00", "2026-10-06T18:00", 0),
+            timed_json("last-night", false, "2026-10-06T17:59", "2026-10-06T17:59", 1),
+            timed_json("all-day", true, "2026-10-06T18:00", "2026-10-06T18:00", 5),
+            timed_json("from-utc", true, "2026-10-07T00:00", "2026-10-07T00:00", 3),
+            timed_json("range", true, "2026-10-04T18:00", "2026-10-08T18:00", 0),
+            timed_json("range-later", true, "2026-10-07T18:00", "2026-10-08T18:00", 0),
+            timed_json("old", true, "2026-10-04T18:00", "2026-10-04T18:00", 0),
+            "{\"id\":\"no-date\",\"projectId\":\"p1\",\"title\":\"No date\"}",
+            "{\"id\":\"done\",\"projectId\":\"p1\",\"title\":\"Done\",\"status\":2,\"dueDate\":\"2026-10-06T18:00:00.000+0000\"}",
+        ])]))
+        let .List(list) = l.view else { assert false; return }
+        assert list.sections.len() == 2
+        assert list.sections[0].title == "Overdue" && list.sections[1].title == "Today"
+        assert l.row_ids() == ["old", "last-night", "all-day", "this-morning", "from-utc", "last-minute", "range"]
+        assert list.sections[0].items.len() == 2
+        assert l.row("old") is .Some(old) && old.accessory == "Oct 5"
+        assert l.row("last-night") is .Some(night) && night.accessory == "Yesterday 11:59 PM" && night.tint == "blue"
+        assert l.row("all-day") is .Some(day) && day.accessory == "Today" && day.tint == "red"
+        assert l.row("range") is .Some(range) && range.accessory == "Oct 5 to Fri"
+    }
+}
+
+test "the filter looks in the title, notes, checklist, tags and list, and needs every word" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(cached([
+            ("p1", [
+                task_json("a", "p1", "Call BANK", 7, ",\"content\":\"Ask about the loan\""),
+                task_json("b", "p1", "Pack", 7, ",\"items\":[{\"title\":\"Passport\",\"status\":0}],\"tags\":[\"travel\"]"),
+                task_json("c", "p1", "École ÉTÉ", 7, ",\"desc\":\"plain description\""),
+            ]),
+            ("p2", [task_json("d", "p2", "Delta", 7), task_json("e", "p2", "Bank later", 20)]),
+        ]))
+        let cases: Vec<(str, Vec<str>)> = [
+            ("bank", ["a"]), ("LOAN", ["a"]), ("passport", ["b"]), ("#travel", ["b"]), ("list p2", ["d"]), ("delta p2", ["d"]),
+            ("bank loan", ["a"]), ("bank passport", []), ("école", ["c"]), ("éTé description", ["c"]), ("Asia", []), ("  ", ["a", "d", "b", "c"]),
+        ]
+        for c in cases {
+            l.type_text(c.0)
+            assert l.row_ids() == c.1
+        }
+        l.type_text("nothing has this")
+        assert l.view is .List(list) && list.empty is .Some(empty) && empty.title == "No task matches"
+        l.press("escape")
+        assert l.row_ids().len() == 4 && l.selected_id() == "a"
+    }
+}
+
+test "500 tasks with long notes, tags and checklists launch, filter and draw inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        // One list with every task, then five lists.
+        let sizes: Vec<u64> = [1, 5]
+        for count in sizes {
+            let lists: Vec<(str, Vec<str>)> = []
+            for k in 0..count {
+                let rows: Vec<str> = []
+                for i in 0..(500 / count) { rows.push(full_task_json("t$k-$i", "p$k", "Synthetic task $i", 2 + i % 6, if count == 1 { 3_500 } else { 4_500 })) }
+                lists.push(("p$k", rows))
+            }
+            let disk = cached(lists)
+            let l = launch_tasks(disk, ADD_NOW_MS)
+            assert l.trap == ""
+            assert l.run_frames() <= 3
+            assert l.row_ids().len() == 51
+            assert l.requests.is_empty()
+            for text in ["s", "step", "zzzz", "no such text", "synthetic plain words more note line", "été", "synthetic task 499"] {
+                l.type_text(text)
+                assert l.trap == ""
+                // The first part of a long search has the first row already.
+                let first = l.selected_id()
+                l.run_frames()
+                assert l.selected_id() == first || first == ""
+                assert !is_loading(l)
+            }
+            assert l.row_ids() == ["t${count - 1}-${500 / count - 1}"] || count == 5
+            l.type_text("synthetic plain")
+            l.run_frames()
+            assert l.row_ids().len() == 51
+            l.press("cmd+i")
+            for _ in 0..3 { l.press("down") }
+            l.press("cmd+enter")
+            l.press("cmd+z")
+            l.press("enter")
+            assert l.view is .Detail(_)
+            assert within_task_limits(l)
+        }
+    }
+}
+
+test "the longest titles, tags, notes and checklists draw inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let items: Vec<str> = []
+        for i in 0..300 { items.push("{\"title\":\"A long checklist item number $i\",\"status\":0}") }
+        let long = std.text.repeat("é", 3_000)
+        let more = ",\"repeatFlag\":\"RRULE:$long\",\"tags\":[\"$long\",\"${std.text.repeat("t", 300)}\"],\"content\":\"${std.text.repeat("ü", 10_500)}\",\"items\":[${std.text.join(items, ",")}]"
+        let rows: Vec<str> = []
+        for i in 0..26 { rows.push(task_json("t$i", "p1", long, 7, more)) }
+        let other: Vec<str> = []
+        for i in 26..52 { other.push(task_json("t$i", "p2", long, 7, more)) }
+        let l = open_tasks(cached([("p1", rows), ("p2", other)]))
+        assert l.requests.is_empty()
+        assert l.row_ids().len() == 51
+        l.press("cmd+i")
+        assert l.view is .List(list) && list.show_detail
+        l.press("down")
+        l.press("enter")
+        assert l.view is .Detail(detail) && detail.markdown.contains("The rest of the notes is in TickTick")
+        assert within_task_limits(l)
+    }
+}
+
+test "a page has 50 rows, and Show More and Show Previous turn it" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let rows: Vec<str> = []
+        for i in 0..120 { rows.push(task_json("t${100 + i}", "p1", "Task ${100 + i}", 7)) }
+        let l = open_tasks(cached([("p1", rows)]))
+        assert l.row_ids().len() == 51 && l.row_ids()[50] == "rows:next"
+        assert l.row("rows:next") is .Some(row) && row.subtitle == "70 more tasks"
+        for _ in 0..50 { l.press("down") }
+        assert l.selected_id() == "rows:next"
+        // The key to complete does nothing on this row.
+        l.press("cmd+enter")
+        assert l.requests.is_empty() && l.selected_id() == "rows:next"
+        l.press("enter")
+        assert l.selected_id() == "t150" && l.row_ids().len() == 52
+        l.press("cmd+enter")
+        assert l.requests[0].url.contains("/task/t150/complete")
+        assert l.selected_id() == "t151"
+        l.press("up")
+        assert l.selected_id() == "t151"
+        for _ in 0..50 { l.press("down") }
+        assert l.selected_id() == "rows:next"
+        l.press("enter")
+        assert l.row_ids().len() == 20 && l.selected_id() == "t201"
+        for _ in 0..19 { l.press("down") }
+        assert l.selected_id() == "rows:previous"
+        l.press("enter")
+        assert l.selected_id() == "t151"
+        assert within_task_limits(l)
+    }
+}
+
+test "the details panel and the task screen show every field" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(cached([("p1", [task_json("0", "p1", "Alpha", 7), full_task_json("t1", "p1", "Water plants", 7, 60)])]))
+        l.press("down")
+        l.press("cmd+i")
+        assert l.view is .List(list) && list.show_detail
+        assert l.row("0") is .Some(other) && other.detail_md == "" && other.actions.len() == 1
+        assert l.row("t1") is .Some(row) && row.detail_md.contains("## Water plants") && row.detail_md.contains("- ✓ First step\n- ○ Second step")
+        assert row_fact(l, "t1", "List") == "List p1"
+        assert row_fact(l, "t1", "Date") == "Today"
+        assert row_fact(l, "t1", "Priority") == "No priority"
+        assert row_fact(l, "t1", "Tags") == "#home,#bills"
+        assert row_fact(l, "t1", "Checklist") == "1/2"
+        assert row_fact(l, "t1", "Reminders") == "9 hours after"
+        assert row_fact(l, "t1", "Created") == "Oct 1 9:00 AM"
+        l.press("enter")
+        assert l.view is .Detail(detail) && detail.title == "Water plants" && detail.can_go_back
+        assert l.fact("Checklist") == "1/2"
+        l.press("escape")
+        assert l.selected_id() == "t1"
+        l.press("cmd+i")
+        assert l.view is .List(list) && !list.show_detail
+    }
+}
+
+// --- Keys ---
+
+test "cmd+O opens the task in TickTick web, and cmd+shift+. copies its title" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("down")
+        l.press("cmd+o")
+        l.press("cmd+shift+.")
+        assert l.opened == ["https://ticktick.com/webapp/#p/p1/tasks/b"]
+        assert l.copied == ["Bravo"]
+        l.press("down")
+        l.press("enter")
+        // Enter on the task screen changes nothing.
+        l.press("enter")
+        l.press("cmd+shift+.")
+        assert l.opened[1] == "https://ticktick.com/webapp/#p/p1/tasks/c" && l.copied[1] == "Charlie"
+        assert l.requests.is_empty()
+    }
+}
+
+test "cmd+N adds a task and comes back to the list with the new task" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("down")
+        l.press("cmd+n")
+        assert l.view is .List(list) && list.can_go_back && list.placeholder.starts_with("call bank")
+        l.press("escape")
+        assert l.selected_id() == "b"
+        l.press("cmd+n")
+        l.type_text("buy milk ~\"List p1\"")
+        l.press("enter")
+        assert paths(l) == ["POST /task"]
+        assert l.disk().store_value("cache/mark/p1") is .Some(_)
+        assert answer(mut l, "/task", 200, task_json("new", "p1", "buy milk", 7))
+        assert !l.hidden && l.toasts == ["Added: buy milk"]
+        // The text of the new task is still in the search box, and it is not a filter.
+        assert l.query != "" && l.row_ids() == ["a", "b", "new", "c", "d", "e"]
+        assert l.selected_id() == "b"
+        assert l.disk().store_value("cache/mark/p1") is .None
+        // The same text does not add the task again.
+        l.press("cmd+n")
+        assert l.row("preview") is .Some(row) && row.title == "Added: buy milk"
+        l.press("enter")
+        assert l.requests.is_empty()
+        l.press("escape")
+        l.press("escape")
+        l.type_text("milk")
+        assert l.row_ids() == ["new"]
+        l.press("escape")
+        assert open_tasks(l.close()).row_ids().len() == 6
+    }
+}
+
+test "Escape from Add Task clears the text first, and cmd+enter adds more than one task" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.type_text("alpha")
+        l.press("cmd+n")
+        // The filter text is the first draft, because it stays in the box.
+        assert l.row("preview") is .Some(row) && row.title == "alpha"
+        l.type_text("one")
+        l.press("cmd+enter")
+        assert answer(mut l, "/task", 200, task_json("n1", "inbox9", "one", 7))
+        assert l.row("preview") is .Some(row) && row.title == "Added: one"
+        l.type_text("two")
+        l.press("cmd+enter")
+        // A reply without a task leaves the mark, and the list syncs.
+        assert answer(mut l, "/task", 200, "")
+        assert l.disk().store_value("cache/mark/inbox") is .Some(_)
+        assert paths(l) == ["GET /project/inbox/data"]
+        l.press("escape")
+        l.press("escape")
+        assert l.row_ids() == ["a", "b", "c", "d", "e", "n1"] && l.query == ""
+        assert answer(mut l, "/inbox/data", 200, data_json("inbox9", [task_json("n1", "inbox9", "one", 7), task_json("n2", "inbox9", "two", 7)]))
+        assert l.row_ids().len() == 7
+        assert l.disk().store_value("cache/mark/inbox") is .None
+    }
+}
+
+test "cmd+N in an empty list, and Enter there opens Add Task" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(cached([("inbox", [])]))
+        assert l.view is .List(list) && list.empty is .Some(empty) && empty.title == "Nothing in Today"
+        l.press("enter")
+        assert l.view is .List(list) && list.can_go_back
+    }
+}
+
+// --- Complete and undo ---
+
+test "cmd+enter sends the complete request, and cmd+Z sends the reopen request" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("down")
+        l.press("cmd+enter")
+        assert paths(l) == ["POST /project/p1/task/b/complete"]
+        assert l.requests[0].body == "" && l.requests[0].header("Authorization") == "Bearer tp_synthetic_token_123"
+        assert l.row_ids() == ["a", "c", "d", "e"] && l.selected_id() == "c"
+        assert l.toasts == ["Completed: Bravo"]
+        assert answer(mut l, "/complete", 200, "")
+        l.press("cmd+z")
+        assert paths(l) == ["POST /task/b"]
+        assert l.requests[0].body == "{\"status\":0,\"id\":\"b\",\"projectId\":\"p1\"}"
+        assert l.row_ids() == ["a", "b", "c", "d", "e"] && l.selected_id() == "b"
+        assert l.toasts[1] == "Marked as not done: Bravo"
+        assert answer(mut l, "/task/b", 200, task_json("b", "p1", "Bravo", 7))
+        assert !is_loading(l) && l.error() == ""
+        // Nothing is left to undo.
+        l.press("cmd+z")
+        assert l.requests.is_empty()
+        let next = open_tasks(l.close())
+        assert next.row_ids().len() == 5 && next.requests.is_empty()
+    }
+}
+
+test "after the last row, the one before it is selected, and an empty list has no selection" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        for _ in 0..4 { l.press("down") }
+        l.press("cmd+enter")
+        assert l.selected_id() == "d"
+        for _ in 0..4 { l.press("cmd+enter") }
+        assert l.row_ids().is_empty()
+        l.press("cmd+enter")
+        assert l.requests.len() == 5
+        for id in ["e", "d", "c", "b", "a"] { assert answer(mut l, "/task/$id/complete", 200, "") }
+        assert open_tasks(l.close()).row_ids().is_empty()
+    }
+}
+
+test "a failed complete puts the row back and shows the error" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("cmd+enter")
+        assert answer(mut l, "/complete", 429, "")
+        assert l.row_ids() == ["a", "b", "c", "d", "e"]
+        assert l.error().contains("Could not complete “Alpha”") && l.error().contains("Wait one minute")
+        assert l.selected_id() == "b"
+        assert l.disk().store_value("cache/mark/p1") is .None
+        // The failed complete has no undo, and the next key hides the error.
+        l.press("cmd+z")
+        assert l.requests.is_empty()
+        l.press("cmd+enter")
+        assert l.error() == "" && paths(l) == ["POST /project/p1/task/b/complete"]
+        assert open_tasks(l.close()).row_ids().contains("a")
+    }
+}
+
+test "a failed undo takes the row away again, and the undo can run again" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("cmd+enter")
+        assert answer(mut l, "/complete", 200, "")
+        l.press("cmd+z")
+        assert answer(mut l, "/task/a", 500, "")
+        assert !l.row_ids().contains("a") && l.error().contains("Could not reopen “Alpha”")
+        // The server failed, so nobody knows the state of the task, and the list syncs.
+        assert paths(l) == ["GET /project/p1/data"]
+        assert l.disk().store_value("cache/mark/p1") is .Some(_)
+        l.press("cmd+z")
+        assert paths(l) == ["GET /project/p1/data", "POST /task/a"]
+        // This reply is older than the second undo.
+        assert answer(mut l, "/data", 200, data_json("p1", [task_json("b", "p1", "Bravo", 7)]))
+        assert l.row_ids() == ["a", "b"]
+        assert answer(mut l, "/task/a", 200, "")
+        assert l.row_ids() == ["a", "b"] && l.error() == ""
+        assert l.disk().store_value("cache/mark/p1") is .None
+    }
+}
+
+test "a complete without a reply syncs the list, and TickTick has the last word" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("cmd+enter")
+        l.fail_request(l.requests[0].id, .Timeout, "timed out")
+        l.run_frames()
+        assert l.row_ids().len() == 5 && l.error().contains("timed out")
+        assert paths(l) == ["GET /project/p1/data"]
+        assert answer(mut l, "/data", 200, data_json("p1", [task_json("b", "p1", "Bravo", 7)]))
+        assert l.row_ids() == ["b"]
+        assert l.disk().store_value("cache/mark/p1") is .None
+    }
+}
+
+test "a failure in a hidden window shows as a toast" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("cmd+enter")
+        l.press("escape")
+        assert l.hidden
+        assert answer(mut l, "/complete", 404, "")
+        assert l.toasts[1].contains("Could not complete “Alpha”")
+        // The store is right although a hidden window has no frames.
+        assert open_tasks(l.disk()).row_ids().len() == 5
+        l.show()
+        assert l.row_ids().len() == 5
+    }
+}
+
+test "an undo waits for its complete, and the task ends open" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        // The complete succeeds, is refused, or gets no answer.
+        for status in [200u16, 404, 503] {
+            let l = open_tasks(five())
+            l.press("cmd+enter")
+            l.press("cmd+z")
+            assert paths(l) == ["POST /project/p1/task/a/complete"]
+            assert l.row_ids().len() == 5
+            assert answer(mut l, "/complete", status, "")
+            // After a refusal the task is still open, so there is nothing to undo.
+            if status == 404 {
+                assert l.requests.is_empty()
+            } else {
+                assert paths(l) == ["POST /task/a"]
+                assert answer(mut l, "/task/a", 200, "")
+            }
+            assert l.row_ids().len() == 5 && l.error() == ""
+            if status == 503 { assert paths(l) == ["GET /project/p1/data"] } else { assert l.disk().store_value("cache/mark/p1") is .None }
+        }
+        // Complete, undo and complete again: each request waits for the one before it.
+        let l = open_tasks(five())
+        l.press("cmd+enter")
+        l.press("cmd+z")
+        l.press("cmd+enter")
+        assert paths(l) == ["POST /project/p1/task/a/complete"]
+        assert answer(mut l, "/complete", 200, "")
+        assert paths(l) == ["POST /task/a"]
+        assert answer(mut l, "/task/a", 200, "")
+        assert paths(l) == ["POST /project/p1/task/a/complete"]
+        assert answer(mut l, "/complete", 200, "")
+        assert l.requests.is_empty() && l.row_ids() == ["b", "c", "d", "e"]
+    }
+}
+
+test "undo goes back 10 steps, newest first" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let rows: Vec<str> = []
+        for i in 0..14 { rows.push(task_json("t${10 + i}", "p1", "Task ${10 + i}", 7)) }
+        let l = open_tasks(cached([("p1", rows)]))
+        for _ in 0..12 { l.press("cmd+enter") }
+        // Eight writes at a time, so the sync always has a free request.
+        assert l.requests.len() == 8
+        while !l.requests.is_empty() { l.reply(l.requests[0].id, 200, ""); l.run_frames() }
+        assert l.row_ids() == ["t22", "t23"]
+        for i in 0..12 {
+            l.press("cmd+z")
+            if i < 10 { assert l.selected_id() == "t${21 - i}" }
+        }
+        assert l.row_ids().len() == 12 && l.row_ids()[0] == "t12"
+        // The undo ends with the window.
+        while !l.requests.is_empty() { l.reply(l.requests[0].id, 200, ""); l.run_frames() }
+        let next = open_tasks(l.close())
+        next.press("cmd+z")
+        assert next.requests.is_empty() && next.row_ids().len() == 12
+    }
+}
+
+test "a repeating task has no undo and brings its next date from TickTick" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let repeat = ",\"repeatFlag\":\"RRULE:FREQ=DAILY;INTERVAL=1\""
+        let l = open_tasks(cached([("p1", [task_json("r", "p1", "Repeat", 6, repeat), task_json("a", "p1", "Alpha", 7)])]))
+        l.press("cmd+enter")
+        assert l.row_ids() == ["a"]
+        l.press("cmd+z")
+        assert paths(l) == ["POST /project/p1/task/r/complete"]
+        assert answer(mut l, "/complete", 200, "")
+        assert paths(l) == ["GET /project/p1/data"]
+        // Until that reply the cache misses the next date, so the mark stays.
+        assert l.disk().store_value("cache/mark/p1") is .Some(_)
+        assert answer(mut l, "/data", 200, data_json("p1", [task_json("r", "p1", "Repeat", 7, repeat), task_json("a", "p1", "Alpha", 7)]))
+        assert l.row_ids() == ["a", "r"] && l.selected_id() == "a"
+        assert l.disk().store_value("cache/mark/p1") is .None
+    }
+}
+
+test "a sync reply that is older than a complete does not bring the task back" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let all: Vec<str> = [task_json("a", "p1", "Alpha", 7), task_json("b", "p1", "Bravo", 7)]
+        // The reply comes before and after the reply to the complete.
+        for early in [true, false] {
+            let l = open_tasks(cached([("p1", all.clone())]))
+            l.press("cmd+shift+r")
+            assert answer(mut l, "/project", 200, lists_json(["p1"]))
+            assert answer(mut l, "/tag", 200, "[]")
+            l.press("cmd+enter")
+            if !early { assert answer(mut l, "/complete", 200, "") }
+            assert answer(mut l, "/p1/data", 200, data_json("p1", all.clone()))
+            assert l.row_ids() == ["b"]
+            if early { assert answer(mut l, "/complete", 200, "") }
+            assert answer(mut l, "/inbox/data", 200, "{}")
+            assert l.row_ids() == ["b"]
+            assert open_tasks(l.disk()).row_ids() == ["b"]
+            // An undo is safe from an older reply too.
+            l.press("cmd+shift+r")
+            assert answer(mut l, "/project", 200, lists_json(["p1"]))
+            assert answer(mut l, "/tag", 200, "[]")
+            l.press("cmd+z")
+            assert answer(mut l, "/task/a", 200, "")
+            assert answer(mut l, "/p1/data", 200, data_json("p1", [all[1].clone()]))
+            assert l.row_ids() == ["a", "b"]
+            assert answer(mut l, "/inbox/data", 200, "{}")
+            // A new sync believes TickTick again.
+            l.press("cmd+shift+r")
+            assert answer(mut l, "/project", 200, lists_json(["p1"]))
+            assert answer(mut l, "/tag", 200, "[]")
+            assert answer(mut l, "/p1/data", 200, data_json("p1", [all[1].clone()]))
+            assert l.row_ids() == ["b"]
+        }
+    }
+}
+
+test "cmd+enter on the task screen completes that task and goes back to the next row" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("down")
+        l.press("enter")
+        assert l.view is .Detail(detail) && detail.title == "Bravo"
+        l.press("cmd+enter")
+        assert paths(l) == ["POST /project/p1/task/b/complete"]
+        assert l.selected_id() == "c"
+        // The task on the screen can go away in a sync.
+        l.press("enter")
+        l.press("cmd+z")
+        assert l.view is .Detail(detail) && detail.title == "Charlie"
+        assert answer(mut l, "/complete", 200, "")
+        assert answer(mut l, "/task/b", 200, "")
+        l.press("cmd+enter")
+        assert paths(l) == ["POST /project/p1/task/c/complete"]
+    }
+}
+
+// --- The right task ---
+
+test "after a filter change, cmd+enter completes the row that Switchblade shows as selected" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        for _ in 0..3 { l.press("down") }
+        assert l.selected_id() == "d"
+        // Switchblade goes to row 0 and sends no Select event.
+        l.type_text("a")
+        assert l.selected == 0
+        let shown = l.selected_id()
+        l.press("cmd+enter")
+        assert shown == "a" && l.requests[0].url.ends_with("/task/$shown/complete")
+        l.type_text("echo")
+        l.press("cmd+enter")
+        assert l.requests[1].url.ends_with("/task/e/complete")
+        l.type_text("")
+        l.press("cmd+enter")
+        assert l.requests[2].url.ends_with("/task/b/complete")
+    }
+}
+
+test "a sync that moves the rows keeps the selection on its task" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("down")
+        l.press("down")
+        l.press("cmd+shift+r")
+        assert answer(mut l, "/project", 200, lists_json(["p1"]))
+        assert answer(mut l, "/tag", 200, "[]")
+        assert answer(mut l, "/inbox/data", 200, "{}")
+        assert answer(mut l, "/p1/data", 200, data_json("p1", [task_json("n", "p1", "New", 5), task_json("m", "p1", "More", 6), task_json("c", "p1", "Zulu now", 7), task_json("d", "p1", "Delta", 7)]))
+        assert l.row_ids() == ["n", "m", "d", "c"] && l.selected_id() == "c"
+        l.press("cmd+enter")
+        assert l.requests[0].url.ends_with("/task/c/complete")
+    }
+}
+
+test "a task that is in two lists shows once, from the newer list" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(cached([("p1", [task_json("a", "p1", "Alpha", 7)]), ("p2", [])]))
+        l.press("cmd+shift+r")
+        l.now_ms += 5_000
+        assert answer(mut l, "/project", 200, lists_json(["p1", "p2"]))
+        assert answer(mut l, "/tag", 200, "[]")
+        assert answer(mut l, "/p2/data", 200, data_json("p2", [task_json("a", "p2", "Alpha moved", 7)]))
+        assert l.row_ids() == ["a"]
+        assert l.row("a") is .Some(row) && row.title == "Alpha moved"
+        l.press("cmd+enter")
+        assert l.requests[l.requests.len() - 1].url.ends_with("/project/p2/task/a/complete")
+        assert l.row_ids().is_empty()
+    }
+}
+
+test "in 400 random steps, a complete always goes to the row that Switchblade shows" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let rows: Vec<str> = []
+        for i in 0..130 { rows.push(task_json("t${100 + i}", "p1", "Task ${100 + (i * 37) % 130} ${if i % 3 == 0 { "red" } else { "blue" }}", 4 + i % 4)) }
+        let l = open_tasks(cached([("p1", rows)]))
+        let completes: u64 = 0
+        for step in 0..400 {
+            let dice = std.rand.splitmix_word(7, step)
+            match dice % 12 {
+                0 | 1 | 2 => l.press("down"),
+                3 => l.press("up"),
+                4 => { let text = if dice % 5 == 0 { "" } else { "red" }; if text != l.query { l.type_text(text) } },
+                5 => if l.query != "task 1${dice % 7}" { l.type_text("task 1${dice % 7}") },
+                6 => l.press("cmd+z"),
+                7 => { l.selected = l.row_ids().len() - std.num.min(l.row_ids().len(), 1); if l.row_ids().len() > 0 { l.send(.Select { id: l.selected_id() }) } },
+                8 => if l.selected_id().starts_with("rows:") { l.press("enter") },
+                9 => if !l.requests.is_empty() {
+                    let r = l.requests[dice % l.requests.len()].clone()
+                    if r.method == "GET" {
+                        // TickTick sends another order and leaves out some tasks.
+                        let sent: Vec<str> = []
+                        for i in 0..130 { if (i + step) % 4 != 0 { sent.push(task_json("t${229 - i}", "p1", "Task ${100 + (i * step) % 130} blue", 4 + (i + step) % 4)) } }
+                        l.reply(r.id, 200, if r.url.ends_with("/project") { lists_json(["p1"]) } else if r.url.contains("/p1/") { data_json("p1", sent) } else { "[]" })
+                    } else {
+                        l.reply(r.id, if dice % 3 == 0 { 404 } else { 200 }, "")
+                    }
+                },
+                10 => { l.press("cmd+shift+r"); let _ = l.next_frame() },
+                _ => {
+                    let id = l.selected_id()
+                    let sent: Vec<u64> = []
+                    for r in l.requests { sent.push(r.id.raw) }
+                    let was_task = id.starts_with("t")
+                    l.press("cmd+enter")
+                    assert !was_task || !l.row_ids().contains(id)
+                    for r in l.requests {
+                        if sent.contains(r.id.raw) || !r.url.ends_with("/complete") { continue }
+                        assert was_task && r.url.contains("/task/$id/")
+                        completes += 1
+                    }
+                },
+            }
+            assert l.trap == ""
+            // The plugin and the launcher agree on the selected row, and only that row has every action.
+            assert l.view is .List(list) && (list.selected ?? "") == l.selected_id()
+            for id in l.row_ids() {
+                if id.starts_with("t") { assert l.row(id) is .Some(row) && row.actions.len() == (if id == l.selected_id() { 4u64 } else { 1 }) }
+            }
+        }
+        assert completes > 10
+        assert within_task_limits(l)
+    }
+}
+
+// --- Interrupted writes ---
+
+test "an instance that closes during a write syncs that list at the next launch" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let first = open_tasks(cached([("p1", [task_json("a", "p1", "Alpha", 7)]), ("p2", [task_json("b", "p2", "Bravo", 7)])]))
+        first.press("cmd+enter")
+        // Close at once, and close after the frame that saves the list.
+        for frames in [0u64, 1] {
+            if frames == 1 { first.run_frames() }
+            let next = open_tasks(first.disk())
+            assert paths(next) == ["GET /project/p1/data"]
+            // A failed sync keeps the mark for the launch after that.
+            assert answer(mut next, "/p1/data", 503, "")
+            assert next.disk().store_value("cache/mark/p1") is .Some(_)
+            let third = open_tasks(next.close())
+            assert paths(third) == ["GET /project/p1/data"]
+            // The complete never arrived, so the task is open.
+            assert answer(mut third, "/p1/data", 200, data_json("p1", [task_json("a", "p1", "Alpha", 7)]))
+            assert third.row_ids() == ["a", "b"]
+            let last = open_tasks(third.close())
+            assert last.requests.is_empty() && last.row_ids() == ["a", "b"]
+        }
+        // The Add Task command syncs the list too.
+        let add = open_add(first.close(), "")
+        assert paths(add) == ["GET /project/p1/data"]
+        assert answer(mut add, "/p1/data", 200, "{}")
+        assert add.disk().store_value("cache/mark/p1") is .None
+        let after = open_tasks(add.close())
+        assert after.requests.is_empty() && after.row_ids() == ["b"]
+    }
+}
+
+test "an interrupted add syncs the list of the new task" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let disk = cached([("p1", [task_json("a", "p1", "Alpha", 7)])])
+        let l = open_add(disk, "")
+        l.type_text("buy milk ~\"List p1\"")
+        l.press("enter")
+        let next = open_tasks(l.close())
+        assert paths(next) == ["GET /project/p1/data"]
+
+        // A finished add is in the cache, also from the Add Task command.
+        let done = open_add(disk, "")
+        done.type_text("buy milk ~\"List p1\"")
+        done.press("enter")
+        assert answer(mut done, "/task", 200, task_json("n", "p1", "buy milk", 7))
+        let after = open_tasks(done.close())
+        assert after.requests.is_empty() && after.row_ids() == ["a", "n"]
+
+        // A refused add changed nothing, and one without a reply can have.
+        for status in [400u16, 502] {
+            let failed = open_add(disk, "")
+            failed.type_text("buy milk")
+            failed.press("enter")
+            assert answer(mut failed, "/task", status, "")
+            assert open_tasks(failed.close()).requests.is_empty() == (status == 400)
+        }
+    }
+}
+
+test "a mark of a list that is gone goes away with the next fetch of the lists" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(five())
+        l.press("cmd+enter")
+        let disk = l.close()
+        let ops: Vec<plugin.StoreOp> = [plugin.StoreOp { key: "cache/lists", value: .Some(std.bytes.of_str("{\"synced_ms\":$ADD_NOW_MS,\"lists\":[],\"tags\":[]}")) }]
+        assert disk.store.commit(ops, .None) is .Ok(_)
+        let next = open_tasks(disk)
+        assert paths(next) == ["GET /project", "GET /tag"]
+        assert answer(mut next, "/project", 200, "[]")
+        assert next.disk().store_value("cache/mark/p1") is .None
+        assert paths(next) == ["GET /tag"]
+    }
+}
+
+test "a stored list from an interrupted save counts as missing" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let disk = five()
+        let ops: Vec<plugin.StoreOp> = [plugin.StoreOp { key: "cache/list/p1", value: .Some(std.bytes.of_str("1\u{1f}$ADD_NOW_MS\u{1f}2")) }]
+        assert disk.store.commit(ops, .None) is .Ok(_)
+        let l = open_tasks(disk)
+        assert l.row_ids().is_empty()
+        assert paths(l) == ["GET /project/p1/data"]
+    }
+}
+
+test "a full store keeps the tasks on screen and syncs them at the next launch" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let disk = harness.Disk { store: small_kv(700, [("account/offset", "+06:00")]), secrets: new_disk().secrets.clone() }
+        let l = open_tasks(disk)
+        assert answer(mut l, "/project", 200, lists_json(["p1"]))
+        assert answer(mut l, "/tag", 200, "[]")
+        assert answer(mut l, "/inbox/data", 200, "{}")
+        assert answer(mut l, "/p1/data", 200, data_json("p1", [full_task_json("a", "p1", "Alpha", 7, 900)]))
+        assert l.row_ids() == ["a", "error:p1"] && list_error(l, "p1").contains("could not be saved")
+        l.press("cmd+enter")
+        assert answer(mut l, "/complete", 200, "")
+        let next = open_tasks(l.close())
+        assert paths(next) == ["GET /project/p1/data"]
+    }
+}
+
+// --- Large accounts and replies ---
+
+test "175 lists sync and launch inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let lists: Vec<str> = []
+        for i in 0..175 { lists.push("{\"id\":\"6226ff9877acee87727f0${100 + i}\",\"name\":\"Synthetic list $i\",\"color\":\"#F18181\",\"sortOrder\":-1099511627776,\"closed\":false,\"viewMode\":\"list\",\"kind\":\"TASK\"}") }
+        let l = open_tasks(new_disk())
+        assert answer(mut l, "/project", 200, "[${std.text.join(lists, ",")}]")
+        assert answer(mut l, "/tag", 200, "[]")
+        assert list_error(l, "") == ""
+        let count: u64 = 0
+        while !l.requests.is_empty() {
+            assert l.requests.len() <= 4
+            let r = l.requests[0].clone()
+            count += 1
+            l.reply(r.id, 200, data_json("p", [task_json("a$count", "p", "Alpha $count", 7), task_json("b$count", "p", "Bravo $count", 20)]))
+            let _ = l.run_frames()
+        }
+        assert count == 176
+        assert l.row("rows:next") is .Some(row) && row.subtitle == "126 more tasks"
+        assert within_task_limits(l)
+        let next = launch_tasks(l.close(), ADD_NOW_MS)
+        assert next.run_frames() < 20
+        assert next.requests.is_empty() && next.row_ids().len() == 51
+        // The same account without a list.
+        next.press("cmd+shift+r")
+        assert answer(mut next, "/project", 200, "[]")
+        assert next.disk().store.len() < 6
+        assert within_task_limits(next)
+    }
+}
+
+test "3,000 short tasks launch in slices" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let rows: Vec<str> = []
+        for i in 0..2_999 { rows.push("{\"id\":\"t$i\",\"title\":\"T\"}") }
+        rows.push(task_json("due", "p1", "Alpha", 7))
+        let l = launch_tasks(cached([("p1", rows)]), ADD_NOW_MS)
+        assert is_loading(l)
+        assert l.run_frames() < 12
+        assert l.requests.is_empty() && !is_loading(l) && l.row_ids() == ["due"]
+        l.press("cmd+enter")
+        assert l.row_ids().is_empty()
+        assert answer(mut l, "/complete", 200, "")
+        assert within_task_limits(l)
+    }
+}
+
+test "more due tasks than one event can sort show a part and say so" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let lists: Vec<(str, Vec<str>)> = []
+        for k in 0..3 {
+            let rows: Vec<str> = []
+            for i in 0..900 { rows.push(task_json("t$k-$i", "p$k", "Synthetic task $i", 7)) }
+            lists.push(("p$k", rows))
+        }
+        let l = open_tasks(cached(lists))
+        assert l.requests.is_empty()
+        assert l.row_ids().len() == 52 && l.row_ids()[51] == "error:many"
+        l.type_text("task 89")
+        l.run_frames()
+        assert l.row_ids().contains("t0-89") && !is_loading(l)
+        l.press("cmd+enter")
+        assert l.requests[0].url.ends_with("/task/t0-89/complete")
+        l.press("cmd+z")
+        assert within_task_limits(l)
+    }
+}
+
+/// Sync one list with this reply, on top of a cache with the task `a`.
+priv fn sync_with(body: str) -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
+    let l = open_tasks(cached([("p1", [task_json("a", "p1", "Alpha", 7)])]))
+    l.press("cmd+shift+r")
+    let _ = answer(mut l, "/project", 200, lists_json(["p1"]))
+    let _ = answer(mut l, "/tag", 200, "[]")
+    let _ = answer(mut l, "/inbox/data", 200, "{}")
+    let _ = answer(mut l, "/p1/data", 200, body)
+    l
+}
+
+/// A reply of about `size` bytes with this element again and again.
+priv fn filled(element: str, size: u64) -> str {
+    let out: str = "{\"tasks\":["
+    let first = true
+    while out.len() + element.len() < size {
+        if !first { out.push(",") }
+        first = false
+        out.push(element)
+    }
+    out.push("]}")
+    out
+}
+
+test "a reply above the safe size keeps the old tasks and shows an error row" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        for size in [2_600_000u64, 4_100_000] {
+            let l = sync_with(filled(full_task_json("t", "p1", "Synthetic", 7, 700), size))
+            assert l.trap == ""
+            assert l.row_ids() == ["a", "error:p1"]
+            assert list_error(l, "p1").contains("too large")
+            l.press("cmd+enter")
+            assert l.requests[0].url.ends_with("/task/a/complete")
+        }
+        // Switchblade itself refuses a body above 4 MiB.
+        let l = open_tasks(five())
+        l.press("cmd+shift+r")
+        assert answer(mut l, "/project", 200, lists_json(["p1"]))
+        for r in l.requests.clone() { if r.url.ends_with("/p1/data") { l.fail_request(r.id, .Quota, "HTTP response exceeded 4 MiB limit") } }
+        assert list_error(l, "p1").contains("too large")
+    }
+}
+
+test "four replies of the largest size sync inside the limits" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let l = open_tasks(new_disk())
+        assert answer(mut l, "/project", 200, lists_json(["p1", "p2", "p3"]))
+        assert answer(mut l, "/tag", 200, "[]")
+        assert l.requests.len() == 4
+        // The notes are cut to what a record keeps, so the tasks fit into the store.
+        for r in l.requests.clone() {
+            let rows: Vec<str> = []
+            for i in 0..17 { rows.push(task_json("${r.id.raw}-$i", "p1", "Synthetic $i", 7, ",\"content\":\"${std.text.repeat("word ", 28_500)}\"")) }
+            let body = data_json("p1", rows)
+            assert body.len() > 2_400_000 && body.len() < 2_500_000
+            l.reply(r.id, 200, body)
+        }
+        l.run_frames()
+        assert l.trap == ""
+        assert l.requests.is_empty() && !is_loading(l)
+        assert l.row_ids().len() == 51
+        assert within_task_limits(l)
+        let next = open_tasks(l.close())
+        assert next.row_ids().len() == 51 && next.requests.is_empty()
+        assert within_task_limits(next)
+    }
+}
+
+test "no shape of a task reply runs out of fuel" {
+    provide { std.sys.Host, plugin.host.Entropy.Deterministic } {
+        let tags: Vec<str> = []
+        for _ in 0..3_000 { tags.push("\"a\"") }
+        let deep = "${std.text.repeat("[", 30)}${std.text.repeat("]", 30)}"
+        let shapes: Vec<str> = [
+            "{}", "{\"id\":\"a\"}", "{\"id\":\"a\",\"title\":\"\"}", "{\"x\":$deep}", "{\"id\":\"a\",\"tags\":[${std.text.join(tags, ",")}]}",
+            "{\"id\":\"a\",\"items\":[${std.text.repeat("{},", 4_000)}{}]}", "{\"id\":\"a\",\"content\":\"${std.text.repeat("\\u00e9", 2_000)}\"}",
+            "{\"id\":\"a\",\"content\":\"${std.text.repeat("\\u001e", 2_000)}\"}", "{\"id\":\"a\",\"content\":\"${std.text.repeat("\\n", 100_000)}\"}",
+            "{\"id\":\"a\",\"content\":\"${std.text.repeat("x", 380_000)}\"}", "{\"id\":\"a\",\"content\":\"${std.text.repeat("é", 300_000)}\"}",
+            "{\"id\":\"a\",\"x\":[${std.text.repeat("$deep,", 5_000)}0]}", "{\"id\":\"a\",\"dueDate\":\"2026-10-06T18:00:00.000+0000\"}",
+            "{\"id\":\"a\",\"x\":[${std.text.repeat("{\"a\":1},", 7_000)}0]}", "{\"id\":\"a\",\"x\":[${std.text.repeat("\"\\n\",", 6_000)}0]}",
+            "{\"id\":\"a\",\"x\":[${std.text.repeat("0,", 30_000)}0]}", "{\"id\":\"a\",\"items\":[${std.text.repeat("{\"title\":\"b\",\"sortOrder\":-1099511627776},", 1_500)}{}]}",
+        ]
+        for shape in shapes {
+            let l = sync_with(filled(shape, std.num.max(300_000, shape.len() + 100)))
+            assert l.trap == ""
+            assert !is_loading(l) && l.requests.is_empty()
+            assert l.event_fuel < 4_800_000
+        }
+        // The part before the tasks has the same limits.
+        for body in ["{\"x\":[${std.text.repeat("$deep,", 40_000)}0],\"tasks\":[]}", "{\"x\":\"${std.text.repeat("x", 300_000)}\",\"tasks\":[]}"] {
+            let l = sync_with(body)
+            assert l.trap == "" && !is_loading(l) && l.event_fuel < 4_800_000
+        }
+    }
+}

@@ -50,6 +50,10 @@ pub struct Launcher {
     /// The most fuel that one event and one view have used.
     pub event_fuel: u64 = 0
     pub view_fuel: u64 = 0
+    /// The fuel of the last event.
+    pub last_event_fuel: u64 = 0
+    /// The plugin has asked for a `Continue` event. `next_frame` delivers it.
+    pub yielded: bool = false
 }
 
 pub fn Disk.empty() -> Disk {
@@ -97,6 +101,7 @@ pub fn launch(wasm: [u8], manifest: str, options: LaunchOptions = LaunchOptions 
     match spawned {
         .Ok((inst, outcome)) => {
             l.event_fuel = plugin.host.Config {}.event_fuel - inst.fuel_left()
+            l.last_event_fuel = l.event_fuel
             l.inst = .Some(move inst)
             l.apply(outcome)
             l.redraw()
@@ -116,7 +121,8 @@ pub fn Launcher.send(mut l: Launcher, event: plugin.Event) needs { plugin.host.E
     let turn = l.turn()
     let .Some(inst) = std.mem.replace(mut l.inst, Option<plugin.host.PluginInstance>.None) else { return }
     let result = inst.send_event(event, turn)
-    l.event_fuel = std.num.max(l.event_fuel, plugin.host.Config {}.event_fuel - inst.fuel_left())
+    l.last_event_fuel = plugin.host.Config {}.event_fuel - inst.fuel_left()
+    l.event_fuel = std.num.max(l.event_fuel, l.last_event_fuel)
     l.inst = .Some(move inst)
     match result {
         .Ok(outcome) => {
@@ -125,6 +131,29 @@ pub fn Launcher.send(mut l: Launcher, event: plugin.Event) needs { plugin.host.E
         },
         .Err(trap) => l.stop(trap),
     }
+}
+
+/// Draw one frame, which delivers a waiting `Continue`. False when nothing waits. A hidden window
+/// draws no frames.
+pub fn Launcher.next_frame(mut l: Launcher) -> bool needs { plugin.host.Entropy } {
+    if !l.yielded || l.hidden || !l.trap.is_empty() { return false }
+    l.yielded = false
+    l.send(.Continue)
+    true
+}
+
+/// Draw frames until the plugin has no work left. Return their number.
+pub fn Launcher.run_frames(mut l: Launcher) -> u64 needs { plugin.host.Entropy } {
+    let count: u64 = 0
+    while count < 10_000 && l.next_frame() { count += 1 }
+    count
+}
+
+/// Show the window again after Escape or `Shell.close` has hidden it.
+pub fn Launcher.show(mut l: Launcher) needs { plugin.host.Entropy } {
+    if !l.hidden { return }
+    l.hidden = false
+    l.send(.Resume)
 }
 
 priv fn Launcher.stop(mut l: Launcher, trap: plugin.TrapInfo) {
@@ -167,6 +196,7 @@ priv fn Launcher.apply(mut l: Launcher, outcome: plugin.host.TurnOutcome) {
             .OpenUrl { url } => l.opened.push(url.clone()),
             .ClipWrite { clip, .. } => l.copied.push(clip.text.clone()),
             .ClosePanel => l.hidden = true,
+            .YieldRequested => l.yielded = true,
             _ => (),
         }
     }

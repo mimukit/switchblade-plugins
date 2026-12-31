@@ -228,6 +228,31 @@ pub fn format_ticktick(local_min: i64, offset_min: i64) -> str {
     "${dt_pad4(y)}-${two_digits(m.to_i64())}-${two_digits(d.to_i64())}T${two_digits(minute / 60)}:${two_digits(minute % 60)}:00.000$offset"
 }
 
+/// Read a TickTick time such as `2026-10-07T03:00:00.000+0000` as minutes since 1970 in UTC. The offset
+/// can also be `+00:00` or `Z`.
+pub fn parse_ticktick(text: str) -> Option<i64> {
+    if text.len() < 17 || text.byte(10) != 'T' || text.byte(13) != ':' { return .None }
+    let day = dt_parse_iso_date(text[0..10]) ?? return .None
+    let hour = dt_two_digits(text, 11) ?? return .None
+    let minute = dt_two_digits(text, 14) ?? return .None
+    if hour > 23 || minute > 59 { return .None }
+    let utc = day * DAY_MIN + hour * 60 + minute
+    let at: u64 = 16
+    while at < text.len() && text.byte(at) != '+' && text.byte(at) != '-' && text.byte(at) != 'Z' { at += 1 }
+    if at == text.len() { return .None }
+    if text.byte(at) == 'Z' { return if at + 1 == text.len() { .Some(utc) } else { .None } }
+    let hours = dt_two_digits(text, at + 1) ?? return .None
+    let minutes_at = if at + 3 < text.len() && text.byte(at + 3) == ':' { at + 4 } else { at + 3 }
+    let minutes = dt_two_digits(text, minutes_at) ?? return .None
+    if minutes_at + 2 != text.len() { return .None }
+    let offset = hours * 60 + minutes
+    .Some(if text.byte(at) == '+' { utc - offset } else { utc + offset })
+}
+
+/// The day of an all-day date. TickTick stores midnight in the zone of the task, which can differ from
+/// the zone of the user, so this takes the nearest midnight on the clock of the user.
+pub fn all_day_of(utc_min: i64, offset_min: i64) -> i64 { day_of(utc_min + offset_min + DAY_MIN / 2) }
+
 /// The IANA name of a zone that always has this offset, or "" when there is none. The names of the
 /// `Etc` area count hours west of UTC, so their sign is the opposite one: `Etc/GMT-6` is `+06:00`.
 pub fn zone_name(offset_min: i64) -> str {
@@ -247,4 +272,27 @@ pub fn zone_name(offset_min: i64) -> str {
         -570 => "Pacific/Marquesas",
         _ => "",
     }
+}
+
+/// A TickTick reminder in words: `TRIGGER:-PT30M` is "30 min before", and `TRIGGER:PT0S` is "On time".
+/// Text in another form stays as it is.
+pub fn reminder_label(trigger: str) -> str {
+    if !trigger.starts_with("TRIGGER:") { return trigger.clone() }
+    let at: u64 = 8
+    let before = at < trigger.len() && trigger.byte(at) == '-'
+    if before { at += 1 }
+    if at >= trigger.len() || trigger.byte(at) != 'P' { return trigger.clone() }
+    at += 1
+    let parts: Vec<str> = []
+    while at < trigger.len() {
+        if trigger.byte(at) == 'T' { at += 1; continue }
+        let num = dt_parse_digits(trigger, at) ?? return trigger.clone()
+        if num.end >= trigger.len() { return trigger.clone() }
+        let unit = match trigger.byte(num.end) { 'W' => "week", 'D' => "day", 'H' => "hour", 'M' => "min", 'S' => "", _ => return trigger.clone() }
+        at = num.end + 1
+        if num.value == 0 || unit.is_empty() { continue }
+        parts.push(if num.value == 1 || unit == "min" { "${num.value} $unit" } else { "${num.value} ${unit}s" })
+    }
+    if parts.is_empty() { return "On time" }
+    "${std.text.join(parts, " ")} ${if before { "before" } else { "after" }}"
 }

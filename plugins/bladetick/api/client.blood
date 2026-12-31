@@ -84,7 +84,8 @@ pub fn send(method: str, path: str, body: Vec<u8>, secret_key: str) -> plugin.Re
 /// Return the body of a 2xx reply, or the reason that there is none.
 pub fn read_reply(result: Result<plugin.HttpResponse, plugin.Error>) -> Result<Vec<u8>, ApiError> {
     match result {
-        .Err(error) => .Err(.Offline { detail: error.detail.clone() }),
+        // Switchblade refuses a body above 4 MiB.
+        .Err(error) => if error.kind is .Quota { .Err(.TooLarge) } else { .Err(.Offline { detail: error.detail.clone() }) },
         .Ok(response) => {
             let code = response.status
             if code >= 200 && code < 300 {

@@ -50,3 +50,32 @@ test "labels" {
     assert time_label(today * 1440 + 15 * 60) == "3:00 PM"
     assert time_label(today * 1440) == "12:00 AM"
 }
+
+test "parse_ticktick reads each form of the offset" {
+    let day = days_from_civil(2026, 10, 7)
+    assert parse_ticktick("2026-10-07T03:00:00+0000") == .Some(day * 1440 + 180)
+    assert parse_ticktick("2026-10-07T03:00:00.000+0000") == .Some(day * 1440 + 180)
+    assert parse_ticktick("2026-10-07T03:00:00Z") == .Some(day * 1440 + 180)
+    assert parse_ticktick("2026-10-07T03:00:00.000+06:00") == .Some(day * 1440 - 180)
+    assert parse_ticktick("2026-10-07T03:00:00.000-0330") == .Some(day * 1440 + 390)
+    assert parse_ticktick(format_ticktick(day * 1440 + 900, 345)) == .Some(day * 1440 + 900 - 345)
+    for bad in ["", "2026-10-07", "2026-13-07T03:00:00+0000", "2026-10-07T25:00:00+0000", "2026-10-07T03:00:00", "2026-10-07T03:00:00+0000x"] {
+        assert parse_ticktick(bad) is .None
+    }
+}
+
+test "an all-day date keeps its day when the task comes from another zone" {
+    let day = days_from_civil(2026, 10, 7)
+    // Midnight at +06:00, at UTC, at +09:00 and at -05:00, read at +06:00.
+    for minutes in [0i64 - 360, 0, 0 - 540, 300] { assert all_day_of(day * 1440 + minutes, 360) == day }
+}
+
+test "reminder_label names the time before the task" {
+    assert reminder_label("TRIGGER:PT0S") == "On time"
+    assert reminder_label("TRIGGER:-PT30M") == "30 min before"
+    assert reminder_label("TRIGGER:-P1DT2H") == "1 day 2 hours before"
+    assert reminder_label("TRIGGER:P0DT9H0M0S") == "9 hours after"
+    assert reminder_label("TRIGGER:-P") == "On time"
+    assert reminder_label("other") == "other"
+    assert reminder_label("TRIGGER:-PT3") == "TRIGGER:-PT3"
+}

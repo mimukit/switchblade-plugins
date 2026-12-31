@@ -6,7 +6,29 @@ Plugins for [Switchblade](https://github.com/anomalyco/switchblade), a keyboard 
 
 | Plugin | What it does |
 |--------|--------------|
-| `bladetick` | Manages [TickTick](https://ticktick.com) tasks. It is in development: sign-in and Add Task work, and the task list comes next. It is a port of [tinytick](https://github.com/mimukit/tinycast-plugins/tree/main/plugins/tinytick). |
+| `bladetick` | Shows the [TickTick](https://ticktick.com) tasks that are overdue or due today, completes them, and adds new ones. Date, priority and checklist changes come later. It is a port of [tinytick](https://github.com/mimukit/tinycast-plugins/tree/main/plugins/tinytick). |
+
+## Tasks
+
+Run "Tasks" in Switchblade. The list shows Overdue and Today from a cache on this machine, and it syncs when the cache is older than 10 minutes. Type to filter by title, notes, checklist, tag or list name. A task must have every word that you type.
+
+| Key | Action |
+|-----|--------|
+| `↵` | Open the task: notes, checklist, date, priority, tags and list |
+| `⌘↵` | Complete the task |
+| `⌘Z` | Undo the last complete, up to 10 steps while the plugin is open |
+| `⌘N` | Add a task and come back to the list |
+| `⌘I` | Show or hide the details panel |
+| `⌘O` | Open the task in TickTick web |
+| `⌘⇧.` | Copy the title |
+| `⌘R` | Refresh the list from the cache, for example on a new day |
+| `⌘⇧R` | Sync with TickTick now |
+| `⌘⇧U` | Open the TickTick account |
+| `Esc` | Clear the filter, then go back or close |
+
+A page has 50 tasks, and the "Show More" row opens the next page. With more than about 1,000 due tasks, the list shows a part of them and says so. A list that does not sync keeps its old tasks and shows a row at the end with the reason. Press `↵` on that row to try again. When you complete a repeating task, the list loads its next date, and there is no undo for it.
+
+After `⌘N`, the text of the new task stays in the search box, because a plugin cannot clear it. The list ignores that text. Press `Esc` to clear it.
 
 ## Add Task
 
@@ -30,7 +52,7 @@ A task without date words is due today. A month name alone stays in the title. T
 
 | Key | Action |
 |-----|--------|
-| `↵` | Add the task and close the window |
+| `↵` | Add the task and close the window, or go back to the list when you came from there |
 | `⌘↵` | Add the task and keep the window open. Change the text to add another one. |
 | `⇥` | Complete the `~list` or `#tag` at the end of the line |
 | `⌘⇧D` | Keep the date words in the title of this task |

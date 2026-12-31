@@ -11,10 +11,12 @@ pub fn open(disk: harness.Disk) -> harness.Launcher needs { std.sys.Fs, plugin.h
     harness.launch(wasm, manifest(), disk: disk.clone())
 }
 
-/// Start the tasks command signed in, with 12 cached lists.
+/// Start the tasks command signed in, with 12 counted lists and a fresh and empty cache.
 pub fn open_signed_in() -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
     open(harness.Disk.of(
-        [("account/offset", "+06:00"), ("cache/list_count", "12"), ("cache/list/p1", "[]")],
+        [("account/offset", "+06:00"), ("cache/list_count", "12"), 
+            ("cache/lists", "{\"synced_ms\":1700000000000,\"lists\":[],\"tags\":[]}"),
+            ("cache/list/inbox", "1\u{1f}1700000000000\u{1f}0")],
         [("token", "tp_synthetic_token_123")],
     ))
 }
@@ -40,4 +42,57 @@ pub fn add_disk(age_ms: i64) -> harness.Disk {
 /// Start the add command signed in, with fresh lists and no argument.
 pub fn open_add_ready() -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
     open_add(add_disk(0), "")
+}
+
+/// Start the tasks command with this disk state, at `ADD_NOW_MS`, and let it read the whole cache.
+pub fn open_tasks(disk: harness.Disk) -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
+    let l = launch_tasks(disk, ADD_NOW_MS)
+    l.run_frames()
+    l
+}
+
+/// Start the tasks command and draw no frame after the launch.
+pub fn launch_tasks(disk: harness.Disk, now_ms: i64) -> harness.Launcher needs { std.sys.Fs, plugin.host.Entropy } {
+    let wasm: Vec<u8> = (try std.sys.Fs.read("plugins/bladetick/plugin.wasm")).ok() ?? []
+    harness.launch(wasm, manifest(), disk: disk.clone(), now_ms: now_ms)
+}
+
+/// A signed-in disk without any cache.
+pub fn new_disk() -> harness.Disk {
+    harness.Disk.of([("account/offset", "+06:00")], [("token", "tp_synthetic_token_123")])
+}
+
+/// Text of about `size` bytes, in lines.
+pub fn long_text(size: u64) -> str {
+    let out: str = ""
+    while out.len() < size { out.push("Synthetic note line with plain words and a bit more.\\n") }
+    out
+}
+
+/// A JSON task that is due on day `due` of October 2026, all day at +06:00.
+pub fn task_json(id: str, list: str, title: str, due: u64, more: str = "") -> str {
+    let day = if due < 11 { "0${due - 1}" } else { "${due - 1}" }
+    "{\"id\":\"$id\",\"projectId\":\"$list\",\"title\":\"$title\",\"isAllDay\":true,\"startDate\":\"2026-10-${day}T18:00:00.000+0000\",\"dueDate\":\"2026-10-${day}T18:00:00.000+0000\",\"timeZone\":\"Asia/Dhaka\",\"status\":0,\"priority\":0$more}"
+}
+
+/// A JSON task with notes, tags and a checklist, as large as a long real one.
+pub fn full_task_json(id: str, list: str, title: str, due: u64, note_bytes: u64) -> str {
+    task_json(id, list, title, due, ",\"content\":\"${long_text(note_bytes)}\",\"desc\":\"\",\"tags\":[\"home\",\"bills\"],\"items\":[{\"id\":\"c1\",\"title\":\"First step\",\"status\":1,\"sortOrder\":-1099511627776,\"startDate\":\"2026-10-07T03:00:00+0000\",\"isAllDay\":false,\"timeZone\":\"Asia/Dhaka\"},{\"id\":\"c2\",\"title\":\"Second step\",\"status\":0,\"sortOrder\":1,\"isAllDay\":false}],\"reminders\":[\"TRIGGER:P0DT9H0M0S\"],\"kind\":\"CHECKLIST\",\"sortOrder\":-1099511627776,\"createdTime\":\"2026-10-01T03:00:00.000+0000\",\"modifiedTime\":\"2026-10-02T03:00:00.000+0000\",\"etag\":\"abcd1234\"")
+}
+
+/// The reply to `GET /open/v1/project/{id}/data`.
+pub fn data_json(list: str, tasks: Vec<str>) -> str {
+    "{\"project\":{\"id\":\"$list\",\"name\":\"Synthetic\"},\"tasks\":[${std.text.join(tasks, ",")}],\"columns\":[]}"
+}
+
+/// `l.reply` for the oldest request whose URL ends with `path`, then the frames that follow. False when
+/// there is no such request.
+pub fn answer(mut l: harness.Launcher, path: str, status: u16, body: str) -> bool needs { plugin.host.Entropy } {
+    for r in l.requests.clone() {
+        if !r.url.ends_with(path) { continue }
+        l.reply(r.id, status, body)
+        l.run_frames()
+        return true
+    }
+    false
 }

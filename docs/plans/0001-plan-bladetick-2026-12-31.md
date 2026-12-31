@@ -30,7 +30,7 @@ Phases 5 and 6 are later work. They add date and priority changes, and checklist
 | Time zone | A UTC offset field on the Account screen, required at sign-in, because the plugin sandbox has no time zone data and Switchblade 0.1.21 passes no zone. The owner's zone has no daylight saving time, so a fixed offset is correct. |
 | Date parser | Adapt Switchblade's own parser: `src/calendar/calendar_create.blood` and the `dt_*` helpers in `src/calc/`. It is MIT, has tests, takes a UTC offset, and returns the text range of each match. The copied files keep the license notice. |
 | Forms | Dates are typed text with the parsed result shown, because plugin forms have no date field. Tags use a pushed list, because forms have no multi-select. |
-| Cache | One `plugin.Store` key per TickTick list, plus one for the lists, tags and sync time. A change rewrites one key, not the whole snapshot. |
+| Cache | One `plugin.Store` key per TickTick list, plus one for the lists, tags and sync time. A change rewrites one key, not the whole snapshot. Phase 4 measured about 30 fuel for each byte of a store write, so a list has a small head key and one key for each 40 KB of its tasks. |
 | Failed write | The cache change reverts and the error shows. No offline queue. Same as tinytick. |
 | First version | Phases 1 to 4, then the live check. The owner uses it, then decides on Phases 5 and 6. |
 | Selected row | `State` holds the selected ID, and `draw` always sets it on the list. After a filter change the plugin selects the first row, because Switchblade moves to row 1 and sends no `Event.Select` (`app_refresh_results`). After a complete, it selects the next row. |
@@ -173,8 +173,10 @@ Done when: three checklist items are added, two are checked and one is moved, an
 
 ## Open questions
 
-- (agent, Phase 1) Does `switchblade ext validate` accept an optional argument on a `schema = 2` command? The shared manifest parser and the launch code support it, but no test covers it. If not, leave the argument out.
-- (agent, Phase 4) What is the safe reply size? JSON decoding costs about 50 fuel units per byte on task rows (measured 2026-12-31), so one event decodes less than 100 KB and a larger reply needs several events. Measure it with the conversion and the cache write included.
+None. The two questions of this plan have measured answers:
+
+- (Phase 1) `switchblade ext validate` accepts an optional argument on a `schema = 2` command. It was checked with a scratch copy of the manifest, so the `add` command declares its argument.
+- (Phase 4) The safe reply size is 2,500,000 bytes for one list. The plugin reads a reply over several events, and no event used more than 4,440,000 of its 5,000,000 fuel with 500 tasks, the conversion and the cache write included. Four replies of that size at one time fit into 24 MB of memory and not into 16 MB, so the manifest sets `memory_mb = 48`. One list can have 3,000 open tasks. One task can have about 110 KB of JSON, or 170 KB when its notes have no line breaks. Above any of these limits the old cache stays and an error row shows. One event writes about 100 KB to the store, so a list is saved in parts of 40 KB. A record keeps the first 20,000 bytes of the notes.
 
 ## Non-goals
 

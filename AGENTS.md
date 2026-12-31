@@ -12,7 +12,7 @@ Run these from any directory, in this order on a fresh clone. The build needs `w
 
 - `scripts/setup.sh` gets the Switchblade commit in `SWITCHBLADE_REF` and its Blood compiler into the ignored `.toolchain/`. A second run does nothing.
 - `scripts/build.sh [plugin]` builds `plugins/<plugin>/plugin.wasm`, or every plugin when no name is given.
-- `scripts/test.sh` is the done-gate. It runs the pure tests, the build and the whole-plugin tests, and exits non-zero when any part fails. It must pass before each commit and each merge. It needs no token and no network.
+- `scripts/test.sh` is the done-gate. It runs the pure tests, the build and the whole-plugin tests, and exits non-zero when any part fails. It must pass before each commit and each merge. It needs no token and no network. The tests run as a release build, because the large replies take minutes in a debug build.
 - `scripts/install.sh <plugin>` builds one plugin and installs it into Switchblade on this machine.
 
 Put a pure test in a `*_tests.blood` file beside the source. Put a whole-plugin test in `tests/<plugin>/`. It runs the built module in Switchblade's own `libs/plugin-host` with the real fuel limits, through the launcher model in `tests/harness/`.
@@ -24,6 +24,7 @@ Put a pure test in a `*_tests.blood` file beside the source. Put a whole-plugin 
 - Do not edit or build inside `.toolchain/`. `scripts/test.sh` stages copies in `.build/test/`.
 - Do not run Switchblade's `scripts/bootstrap.sh`. It can add a code-signing certificate to the login Keychain. `scripts/install-toolchain.sh` installs only the compiler.
 - Keep the Switchblade notice in `plugins/bladetick/dates/`: `civil.blood` and `words.blood` are adapted from its source, and their headers name the commit.
+- Test each new screen, reply and store write with its largest input in `tests/<plugin>/`. A plugin that uses more than 5,000,000 fuel in one event, or 2,000,000 in one view, stops with an error. A store write and a view cost about 30 fuel for each byte, and one look at the remaining fuel costs about 8,000.
 - Never commit a token, a `.env` file or a built `.wasm` file.
 - Keep a secret in `plugin.Secrets` and send it through the `secret_header` fields of a request. Never put a secret in `plugin.Store` or a log line.
 - This repo is public. Do not put personal task data in a fixture, a test or a doc.

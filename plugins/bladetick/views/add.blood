@@ -50,6 +50,15 @@ priv fn add_line(s: State) -> str {
     if s.query.is_empty() { s.add.argument.clone() } else { s.query.clone() }
 }
 
+/// Show Add Task above the task list. The filter text stays in the search box, so it is the first draft.
+/// Text of a task that is already added is not a new draft.
+pub fn push_add(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
+    s.add = AddScreen { added_title: if has_left_text(s) { s.tasks.left_title.clone() } else { "" } }
+    s.selected = PREVIEW_ROW
+    push_screen(mut s, .Add)
+    open_add(mut s)
+}
+
 /// Show the cached lists and tags, and get new ones when they are old.
 pub fn open_add(mut s: State) needs { plugin.Http, plugin.Store, std.sys.Clock } {
     s.lists = bladetick.store.load_lists()
@@ -131,7 +140,7 @@ pub fn change_line(mut s: State) {
 // --- Create ---
 
 /// Create the task of the row `row_id`. With `keep_open` the window stays open after the reply.
-pub fn submit_add(mut s: State, row_id: str, keep_open: bool) needs { plugin.Http, std.sys.Clock, std.sys.Random } {
+pub fn submit_add(mut s: State, row_id: str, keep_open: bool) needs { plugin.Http, plugin.Store, std.sys.Clock, std.sys.Random } {
     if is_adding(s) || !s.add.added_title.is_empty() { return }
     s.selected = row_id.clone()
     refresh_add(mut s)
@@ -141,9 +150,14 @@ pub fn submit_add(mut s: State, row_id: str, keep_open: bool) needs { plugin.Htt
     let ids = new_ids(s.add.draft.items.len())
     let task = bladetick.parse.draft_to_task(s.add.draft, list_id, s.add.today, s.account.offset_min ?? 0, ids)
     let body = std.bytes.of_str(std.json.encode<bladetick.parse.NewTask>(task))
+    let cache_id = if list_id.is_empty() { bladetick.store.INBOX_ID } else { list_id }
+    begin_write(mut s.tasks, cache_id)
     match try bladetick.api.send("POST", TASK_PATH, body, bladetick.api.TOKEN_KEY) {
-        .Ok(id) => add_pending(mut s, id, .AddTask { line: add_line(s), title: task.title.clone(), keep_open }),
-        .Err(error) => s.add.error = "Could not send the task: ${error.message("the request did not start")}",
+        .Ok(id) => add_pending(mut s, id, .AddTask { line: add_line(s), title: task.title.clone(), keep_open, list_id: cache_id }),
+        .Err(error) => {
+            end_write(mut s, cache_id, true)
+            s.add.error = "Could not send the task: ${error.message("the request did not start")}"
+        },
     }
 }
 
@@ -197,21 +211,39 @@ pub fn finish_add(
     line: str,
     title: str,
     keep_open: bool,
+    list_id: str,
     result: Result<plugin.HttpResponse, plugin.Error>,
-) needs { plugin.Shell, plugin.Notify } {
+) needs { plugin.Shell, plugin.Notify, plugin.Store } {
     let same_line = add_line(s) == line
     match bladetick.api.read_reply(result) {
-        .Ok(_) => {
+        .Ok(body) => {
+            // Without the task in the cache, the mark makes a sync get it.
+            let kept = keep_new_task(mut s, list_id, body)
+            end_write(mut s, list_id, kept)
+            if !kept && s.tasks.keeps_tasks { ask_for(mut s.tasks, list_id) }
             s.add.error = ""
             s.add.keep_dates = false
             if same_line { s.add.added_title = title.clone() }
             else if s.add.argument == line { s.add.argument = "" }
             // The window stays open when the user has already gone on to other text or another screen.
-            if !keep_open && same_line && top_screen(s) is .Add { plugin.Shell.close() }
+            if !keep_open && same_line && top_screen(s) is .Add {
+                if s.screens.len() == 1 {
+                    plugin.Shell.close()
+                } else {
+                    // A plugin cannot clear the search box, so the list must not filter by this text.
+                    s.tasks.left_text = s.query.clone()
+                    s.tasks.left_title = title.clone()
+                    s.tasks.stale = true
+                    let _ = try s.screens.pop()
+                }
+            }
             plugin.Notify.toast("Added: $title")
         },
         .Err(error) => {
-            let reason = if bladetick.api.may_have_arrived(result) { "${error.short()} $MAYBE_ADDED" } else { error.message() }
+            let unknown = bladetick.api.may_have_arrived(result)
+            end_write(mut s, list_id, !unknown)
+            if unknown && s.tasks.keeps_tasks { ask_for(mut s.tasks, list_id) }
+            let reason = if unknown { "${error.short()} $MAYBE_ADDED" } else { error.message() }
             s.add.error = if same_line { reason } else { "“$title”: $reason" }
         },
     }
@@ -243,7 +275,7 @@ pub fn load_lists(mut s: State) needs { plugin.Http } {
     }
 }
 
-pub fn finish_lists(mut s: State, result: Result<plugin.HttpResponse, plugin.Error>) needs { plugin.Store, std.sys.Clock } {
+pub fn finish_lists(mut s: State, result: Result<plugin.HttpResponse, plugin.Error>) needs { plugin.Http, plugin.Store, std.sys.Clock } {
     match bladetick.api.read_lists(result) {
         .Ok(lists) => {
             s.lists.lists = lists
@@ -251,8 +283,12 @@ pub fn finish_lists(mut s: State, result: Result<plugin.HttpResponse, plugin.Err
             // The lists are in memory. When the store is full, the next launch gets them again.
             let _ = try bladetick.store.save_lists(s.lists)
             let _ = try save_list_count(mut s, s.lists.lists.len())
+            finish_list_sync(mut s)
         },
-        .Err(error) => s.lists_error = error.message(),
+        .Err(error) => {
+            s.lists_error = error.message()
+            fail_list_sync(mut s, s.lists_error.clone())
+        },
     }
 }
 
@@ -271,7 +307,7 @@ priv fn is_loading_lists(s: State) -> bool {
 // --- View ---
 
 priv fn add_view(s: State) -> plugin.View {
-    let account = plugin.action("account", "Open Account", icon: "person.crop.circle", shortcut: "cmd+shift+u")
+    let account = plugin.action("account", "Open Account", icon: "person.crop.circle.fill", shortcut: "cmd+shift+u")
     let line = add_line(s)
     let is_empty = std.text.trim(line).is_empty()
     let sections: Vec<plugin.Section> = []
@@ -290,6 +326,7 @@ priv fn add_view(s: State) -> plugin.View {
         loading: is_adding(s) || (is_loading_lists(s) && s.lists.synced_ms == 0),
         error: s.add.error.clone(),
         detail: !is_empty,
+        can_go_back: s.screens.len() > 1,
         empty: .Some(plugin.empty("Type a task",
             icon: "plus.circle",
             message: "tomorrow 3pm, fri, every mon · !high · #tag · ~list · remind 30m · :: item; item · \"quoted text\" stays in the title")),
@@ -319,13 +356,13 @@ priv fn preview_row(s: State) -> plugin.ListItem {
             subtitle: "Change the text to add another task", icon: "checkmark.circle.fill", tint: "green", completion: completion, actions: actions)
     }
     if s.add.too_long {
-        return plugin.item(PREVIEW_ROW, TOO_LONG, icon: "exclamationmark.triangle", tint: "red", actions: actions)
+        return plugin.item(PREVIEW_ROW, TOO_LONG, icon: "exclamationmark.triangle.fill", tint: "red", actions: actions)
     }
     let problem = list_problem(s)
     plugin.item(PREVIEW_ROW,
         if s.add.draft.title.is_empty() { "Untitled" } else { s.add.draft.title.clone() },
         subtitle: if problem.is_empty() { due_text(s) } else { problem.clone() },
-        icon: if problem.is_empty() { "circle" } else { "exclamationmark.triangle" },
+        icon: if problem.is_empty() { "circle.fill" } else { "exclamationmark.triangle.fill" },
         tint: if problem.is_empty() { "blue" } else { "red" },
         completion: completion,
         metadata: if s.selected == PREVIEW_ROW { draft_facts(s) } else { [] },
@@ -335,7 +372,7 @@ priv fn preview_row(s: State) -> plugin.ListItem {
 
 priv fn suggestion_row(s: State, row: Suggestion) -> plugin.ListItem {
     plugin.item(row.id, row.title,
-        icon: if row.id.starts_with("list:") { "folder" } else { "tag" },
+        icon: if row.id.starts_with("list:") { "folder" } else { "number" },
         completion: row.line.clone(),
         accessory: "Tab",
         metadata: if s.selected == row.id { draft_facts(s) } else { [] },

@@ -1,0 +1,695 @@
+/// The task lists in memory: reading the cache, the sync with TickTick, and the marks of interrupted
+/// writes.
+///
+/// One event has fuel for a part of the work only. `work` does what fits, then asks Switchblade for a
+/// `Continue` event and goes on there.
+namespace bladetick
+
+/// Requests of one sync that wait for a reply or for fuel to read it.
+priv const MAX_SYNC_REQUESTS: u64 = 4
+/// Fuel that must be left before a step starts. The steps that depend on the size of a list want most
+/// of an event, so they run early in it.
+priv const PART_FUEL: u64 = 2_500_000
+priv const READ_TASK_FUEL: u64 = 6_000
+priv const READ_RESERVE: u64 = 500_000
+priv const DROP_FUEL: u64 = 60_000
+/// A store write of `n` bytes uses `n * SAVE_BYTE_FUEL + SAVE_FUEL`.
+priv const SAVE_BYTE_FUEL: u64 = 34
+priv const SAVE_FUEL: u64 = 800_000
+priv const ROWS_FUEL: u64 = 2_500_000
+
+/// One TickTick list with its open tasks.
+pub struct TaskList {
+    pub id: str
+    pub name: str
+    /// When TickTick sent the tasks. 0 means never.
+    pub synced_ms: i64 = 0
+    /// The step of the request that brought the tasks, see `TaskState.step`.
+    pub asked_at: u64 = 0
+    /// Why the last sync of this list failed, or "".
+    pub error: str = ""
+    /// False until the cache of this list is read.
+    pub loaded: bool = false
+    pub tasks: Vec<bladetick.store.Task> = []
+    /// The parts of the stored list.
+    pub part_sizes: Vec<u64> = []
+    /// The parts of which the store has an older version, or none.
+    pub unsaved: Vec<u64> = []
+    /// The number of parts in the store, and true when its head must be written again.
+    priv stored_parts: u64 = 0
+    priv new_head: bool = false
+}
+
+/// A list that is read from the cache now.
+priv struct CacheRead {
+    list_id: str
+    head: bladetick.store.ListHead
+    part: u64
+    reader: Option<bladetick.store.PartReader>
+}
+
+/// A reply with tasks that is read now, or that waits for its turn.
+priv struct TaskReply {
+    list_id: str
+    asked_at: u64
+    reader: bladetick.api.TaskReader
+}
+
+/// A list that needs a sync because a write to it can be unknown to the cache.
+priv struct Mark {
+    list_id: str
+    /// Only a request after this step clears the mark.
+    since: u64
+}
+
+pub struct TaskState {
+    /// False in the Add Task command, which does not keep tasks in memory.
+    pub keeps_tasks: bool = false
+    pub lists: Vec<TaskList> = []
+    priv cache_read: Option<CacheRead> = .None
+    priv replies: Vec<TaskReply> = []
+    /// Lists that no longer exist and still have parts in the store.
+    priv gone: Vec<str> = []
+    /// Lists that wait for a request.
+    priv queue: Vec<str> = []
+    priv marks: Vec<Mark> = []
+    /// The lists that have a mark in the store.
+    priv stored_marks: Vec<str> = []
+    /// Counts requests and replies, so that a reply can be compared with a write.
+    priv step: u64 = 0
+    /// The reply for the lists starts the sync of every list.
+    priv sync_all: bool = false
+    priv syncing: bool = false
+    /// The user asked for this sync, so its end shows a toast.
+    priv tell_user: bool = false
+    /// Why the lists did not load, or "".
+    pub sync_error: str = ""
+
+    pub writes: Vec<TaskWrite> = []
+    pub changes: Vec<LocalChange> = []
+    pub undo: Vec<UndoEntry> = []
+    /// Why the last write failed, or "". It goes away with the next action.
+    pub error: str = ""
+
+    /// The number of tasks that match the view and the filter. `cards` holds the ones of the page.
+    pub match_count: u64 = 0
+    /// There are more due tasks than one event can sort.
+    pub too_many: bool = false
+    pub cards: Vec<TaskCard> = []
+    pub page: u64 = 0
+    /// The filter behind `cards`, and a number that is new for each filter.
+    pub filter: str = ""
+    pub filter_number: u64 = 0
+    /// The tasks have changed, so the rows must be worked out again.
+    pub stale: bool = true
+    /// The selected row, and its place in the page.
+    pub selected: str = ""
+    pub position: u64 = 0
+    /// The user has moved the selection or typed, so new rows must not move it.
+    pub touched: bool = false
+    pub show_detail: bool = false
+    /// The day on the clock of the user.
+    pub today: i64 = 0
+    /// Text that Add Task left in the search box. It is not a filter.
+    pub left_text: str = ""
+    pub left_title: str = ""
+    /// The task on the task screen.
+    pub open: Option<TaskCard> = .None
+    pub open_gone: bool = false
+}
+
+pub fn TaskState.next_step(mut t: TaskState) -> u64 {
+    t.step += 1
+    t.step
+}
+
+pub fn list_index(t: TaskState, list_id: str) -> Option<u64> {
+    for i in 0..t.lists.len() { if t.lists[i].id == list_id { return .Some(i) } }
+    .None
+}
+
+/// The place of a task: its list and its index there. A task that moved to another list can be in two
+/// lists until both are synced. The newer list wins.
+pub fn find_task(t: TaskState, task_id: str) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for i in 0..t.lists.len() {
+        if found is .Some((best, _)) && t.lists[best].synced_ms >= t.lists[i].synced_ms { continue }
+        for j in 0..t.lists[i].tasks.len() {
+            if t.lists[i].tasks[j].id == task_id { found = .Some((i, j)); break }
+        }
+    }
+    found
+}
+
+/// Take a task out of every list.
+pub fn remove_task(mut t: TaskState, task_id: str) {
+    t.stale = true
+    for i in 0..t.lists.len() { remove_from(mut t.lists[i], task_id) }
+}
+
+pub fn remove_from(mut list: TaskList, task_id: str) {
+    for j in 0..list.tasks.len() {
+        if list.tasks[j].id != task_id { continue }
+        let old = (try list.tasks.remove(j)).ok() ?? return
+        list.change_part(old.part, 0, old.raw.len() + 1)
+        return
+    }
+}
+
+pub fn TaskList.has_task(list: TaskList, task_id: str) -> bool {
+    for task in list.tasks { if task.id == task_id { return true } }
+    false
+}
+
+/// Put a task into a list, in place of an older copy.
+pub fn put_task(mut t: TaskState, list_id: str, task: bladetick.store.Task) {
+    let i = list_index(t, list_id) ?? return
+    t.stale = true
+    let added = task.clone()
+    for j in 0..t.lists[i].tasks.len() {
+        if t.lists[i].tasks[j].id != task.id { continue }
+        added.part = t.lists[i].tasks[j].part
+        t.lists[i].change_part(added.part, added.raw.len(), t.lists[i].tasks[j].raw.len())
+        t.lists[i].tasks[j] = move added
+        return
+    }
+    t.lists[i].add_task(move added)
+}
+
+priv fn TaskList.change_part(mut list: TaskList, part: u64, more: u64, less: u64) {
+    if part >= list.part_sizes.len() { return }
+    list.part_sizes[part] = list.part_sizes[part] + more - std.num.min(less, list.part_sizes[part])
+    if !list.unsaved.contains(part) { list.unsaved.push(part) }
+}
+
+priv fn TaskList.add_task(mut list: TaskList, move task: bladetick.store.Task) {
+    let parts = list.part_sizes.len()
+    task.part = bladetick.store.part_for(mut list.part_sizes, task)
+    if list.part_sizes.len() > parts { list.new_head = true }
+    list.change_part(task.part, 0, 0)
+    list.tasks.push(move task)
+}
+
+priv fn TaskList.is_saved(list: TaskList) -> bool { !list.new_head && list.unsaved.is_empty() }
+
+// --- Marks ---
+
+/// Note a write to a list before it is sent.
+pub fn begin_write(mut t: TaskState, list_id: str) needs { plugin.Store } {
+    if t.stored_marks.contains(list_id) { return }
+    bladetick.store.set_mark(list_id)
+    t.stored_marks.push(list_id.clone())
+}
+
+/// A write to a list has its reply. With `known` the cache already shows the result, and without it
+/// the mark stays until a sync of the list succeeds.
+pub fn end_write(mut s: State, list_id: str, known: bool) needs { plugin.Store } {
+    if !known { add_mark(mut s.tasks, list_id) }
+    clear_mark(mut s, list_id)
+}
+
+priv fn add_mark(mut t: TaskState, list_id: str) {
+    let since = t.next_step()
+    for i in 0..t.marks.len() { if t.marks[i].list_id == list_id { t.marks[i].since = since; return } }
+    t.marks.push(Mark { list_id: list_id.clone(), since })
+}
+
+/// Delete the stored mark when nothing needs it. A change that is not in the store yet needs it, because
+/// the next launch reads the store.
+priv fn clear_mark(mut s: State, list_id: str) needs { plugin.Store } {
+    if !s.tasks.stored_marks.contains(list_id) || is_marked(s.tasks, list_id) { return }
+    if list_index(s.tasks, list_id) is .Some(i) && !s.tasks.lists[i].is_saved() { return }
+    for write in s.tasks.writes { if write.list_id == list_id { return } }
+    for p in s.pending { if p.work is .AddTask { list_id: other, .. } && other == list_id { return } }
+    bladetick.store.drop_mark(list_id)
+    let kept: Vec<str> = []
+    for other in s.tasks.stored_marks { if other != list_id { kept.push(other.clone()) } }
+    s.tasks.stored_marks = move kept
+}
+
+// --- Open ---
+
+/// Start to read the cache. It runs at the launch and after a sign-in, and `work` goes on from there.
+pub fn open_tasks(mut s: State) needs { plugin.Store } {
+    if s.tasks.lists.is_empty() { read_list_names(mut s, true) }
+    s.tasks.stale = true
+}
+
+/// Sync the lists with an interrupted write. The Add Task command has no other use for tasks.
+pub fn open_marked(mut s: State) needs { plugin.Http, plugin.Store } {
+    if !s.tasks.lists.is_empty() { return }
+    read_list_names(mut s, false)
+    start_marked(mut s)
+}
+
+priv fn read_list_names(mut s: State, keeps_tasks: bool) needs { plugin.Store } {
+    s.tasks.keeps_tasks = keeps_tasks
+    s.lists = bladetick.store.load_lists()
+    merge_lists(mut s)
+    for i in 0..s.tasks.lists.len() { s.tasks.lists[i].loaded = false }
+    for list_id in bladetick.store.load_marks() {
+        add_mark(mut s.tasks, list_id)
+        s.tasks.stored_marks.push(list_id.clone())
+    }
+}
+
+/// Make the task lists match the lists of the account: the Inbox first, then each open list. A list
+/// that no longer exists loses its cache.
+priv fn merge_lists(mut s: State) needs { plugin.Store } {
+    let names: Vec<bladetick.store.TickList> = [bladetick.store.inbox()]
+    for list in s.lists.lists { if !list.closed { names.push(list.clone()) } }
+    let old = std.mem.replace(mut s.tasks.lists, [])
+    let known: std.Map<str, u64> = std.Map.new<str, u64>()
+    let slots: Vec<Option<TaskList>> = []
+    for list in move old {
+        known.insert(list.id.clone(), slots.len())
+        slots.push(.Some(list))
+    }
+    let next: Vec<TaskList> = []
+    for name in names {
+        let was: Option<TaskList> = match known.lookup(name.id) {
+            .Some(i) => std.mem.replace(mut slots[i], Option<TaskList>.None),
+            .None => .None,
+        }
+        match move was {
+            .Some(list) => { list.name = name.name.clone(); next.push(move list) },
+            // A new list has no cache to read.
+            .None => next.push(TaskList { id: name.id.clone(), name: name.name.clone(), loaded: s.tasks.keeps_tasks }),
+        }
+    }
+    s.tasks.lists = move next
+    s.tasks.stale = true
+    let gone: Vec<str> = []
+    for slot in slots { if slot is .Some(list) { gone.push(list.id.clone()) } }
+    if gone.is_empty() { return }
+    // One write for all, because 175 separate ones need more fuel than an event has.
+    bladetick.store.drop_heads(gone)
+    let marks: Vec<Mark> = []
+    for mark in s.tasks.marks { if !gone.contains(mark.list_id) { marks.push(mark.clone()) } }
+    s.tasks.marks = move marks
+    let stored: Vec<str> = []
+    for list_id in s.tasks.stored_marks { if !gone.contains(list_id) { stored.push(list_id.clone()) } }
+    s.tasks.stored_marks = move stored
+    for list_id in move gone { s.tasks.gone.push(list_id) }
+}
+
+/// Delete the parts of the lists that are gone. False when the fuel of this event ends first.
+priv fn drop_gone(mut t: TaskState) -> bool needs { plugin.Store, plugin.Budget } {
+    let left = plugin.Budget.remaining()
+    let count: u64 = if left > READ_RESERVE { (left - READ_RESERVE) / DROP_FUEL } else { 0 }
+    while !t.gone.is_empty() {
+        if count == 0 { return false }
+        count -= 1
+        let list_id = (try t.gone.pop()).ok() ?? return true
+        // The list can come back in the same window.
+        if list_index(t, list_id) is .None { bladetick.store.drop_list(list_id) }
+    }
+    true
+}
+
+priv fn forget_mark(mut s: State, list_id: str) needs { plugin.Store } {
+    let kept: Vec<Mark> = []
+    for mark in s.tasks.marks { if mark.list_id != list_id { kept.push(mark.clone()) } }
+    s.tasks.marks = move kept
+    clear_mark(mut s, list_id)
+}
+
+// --- Sync ---
+
+pub fn is_marked(t: TaskState, list_id: str) -> bool {
+    for mark in t.marks { if mark.list_id == list_id { return true } }
+    false
+}
+
+pub fn is_syncing(s: State) -> bool {
+    if !s.tasks.queue.is_empty() || !s.tasks.replies.is_empty() || s.tasks.sync_all { return true }
+    for p in s.pending { if p.work is .SyncTasks { .. } { return true } }
+    false
+}
+
+/// True until the whole cache is on screen.
+pub fn is_reading_cache(t: TaskState) -> bool {
+    if t.cache_read is .Some(_) { return true }
+    for list in t.lists { if !list.loaded { return t.keeps_tasks } }
+    false
+}
+
+/// Sync every list, because the user asked for it.
+pub fn sync_now(mut s: State) needs { plugin.Http } {
+    if is_syncing(s) || is_reading_cache(s.tasks) { return }
+    s.tasks.tell_user = true
+    start_full_sync(mut s)
+}
+
+priv fn start_full_sync(mut s: State) needs { plugin.Http } {
+    s.tasks.sync_error = ""
+    s.tasks.sync_all = true
+    load_lists(mut s)
+    if !is_loading_lists(s) { fail_list_sync(mut s, s.lists_error.clone()) }
+}
+
+/// Sync what is old, what has no cache, and what an interrupted write has marked.
+pub fn start_due_sync(mut s: State) needs { plugin.Http, std.sys.Clock } {
+    if is_syncing(s) || is_reading_cache(s.tasks) || !s.tasks.keeps_tasks { return }
+    let now = clock_ms()
+    if s.lists.is_old(now) { start_full_sync(mut s); return }
+    for list in s.tasks.lists {
+        if bladetick.store.is_old_time(list.synced_ms, now) { ask_for(mut s.tasks, list.id) }
+    }
+    start_marked(mut s)
+}
+
+/// Queue the marked lists. A mark of an unknown list needs new lists first.
+priv fn start_marked(mut s: State) needs { plugin.Http } {
+    let unknown = false
+    for i in 0..s.tasks.marks.len() {
+        let list_id = s.tasks.marks[i].list_id.clone()
+        if list_index(s.tasks, list_id) is .Some(_) { ask_for(mut s.tasks, list_id) } else { unknown = true }
+    }
+    if unknown { load_lists(mut s) }
+}
+
+/// Queue the sync of one list.
+pub fn ask_for(mut t: TaskState, list_id: str) {
+    for waiting in t.queue { if waiting == list_id { return } }
+    t.queue.push(list_id.clone())
+}
+
+pub fn retry_list(mut s: State, list_id: str) needs { plugin.Http } {
+    if list_id.is_empty() { sync_now(mut s); return }
+    let i = list_index(s.tasks, list_id) ?? return
+    s.tasks.lists[i].error = ""
+    s.tasks.stale = true
+    s.tasks.touched = true
+    ask_for(mut s.tasks, list_id)
+}
+
+/// The lists of the account have arrived. `s.lists` holds them.
+pub fn finish_list_sync(mut s: State) needs { plugin.Http, plugin.Store } {
+    if s.tasks.lists.is_empty() { return }
+    merge_lists(mut s)
+    s.tasks.sync_error = ""
+    // Nothing can sync a list that is gone.
+    let gone: Vec<str> = []
+    for mark in s.tasks.marks { if list_index(s.tasks, mark.list_id) is .None { gone.push(mark.list_id.clone()) } }
+    for list_id in gone { forget_mark(mut s, list_id) }
+    if s.tasks.sync_all {
+        s.tasks.sync_all = false
+        s.tasks.queue = []
+        for list in s.tasks.lists { s.tasks.queue.push(list.id.clone()) }
+    } else {
+        for i in 0..s.tasks.marks.len() { ask_for(mut s.tasks, s.tasks.marks[i].list_id.clone()) }
+    }
+}
+
+/// The lists did not arrive. The old lists stay, and the marked ones can still sync.
+pub fn fail_list_sync(mut s: State, reason: str) {
+    if !s.tasks.sync_all { return }
+    s.tasks.sync_all = false
+    s.tasks.sync_error = reason.clone()
+    s.tasks.stale = true
+    for i in 0..s.tasks.marks.len() {
+        let list_id = s.tasks.marks[i].list_id.clone()
+        if list_index(s.tasks, list_id) is .Some(_) { ask_for(mut s.tasks, list_id) }
+    }
+}
+
+/// Send requests for the queue, at most four at a time.
+priv fn send_syncs(mut s: State) needs { plugin.Http, std.sys.Clock } {
+    let busy = s.tasks.replies.len()
+    for p in s.pending { if p.work is .SyncTasks { .. } | .LoadLists | .LoadTags { busy += 1 } }
+    while busy < MAX_SYNC_REQUESTS && !s.tasks.queue.is_empty() {
+        let list_id = (try s.tasks.queue.remove(0)).ok() ?? break
+        if list_index(s.tasks, list_id) is .None { continue }
+        if send_sync(mut s, list_id, false) { busy += 1 }
+    }
+}
+
+/// Ask TickTick for the tasks of one list. The window is the second way to get the Inbox: it covers 14
+/// days only, and it is for an account where the first way fails.
+priv fn send_sync(mut s: State, list_id: str, window: bool) -> bool needs { plugin.Http, std.sys.Clock } {
+    let asked_at = s.tasks.next_step()
+    let sent = if window {
+        let offset = s.account.offset_min ?? 0
+        let today = bladetick.dates.day_of(bladetick.dates.local_minute(clock_ms(), offset)) * bladetick.dates.DAY_MIN
+        let week = 7 * bladetick.dates.DAY_MIN
+        let from = bladetick.dates.format_ticktick(today - week, offset)
+        let to = bladetick.dates.format_ticktick(today + week, offset)
+        let body = "{\"projectIds\":[\"inbox\"],\"startDate\":\"$from\",\"endDate\":\"$to\"}"
+        try bladetick.api.send("POST", "/open/v1/task/undone", std.bytes.of_str(body), bladetick.api.TOKEN_KEY)
+    } else {
+        try bladetick.api.send("GET", "${bladetick.api.list_path(list_id)}/data", [], bladetick.api.TOKEN_KEY)
+    }
+    match sent {
+        .Ok(id) => { add_pending(mut s, id, .SyncTasks { list_id: list_id.clone(), asked_at, window }); true },
+        .Err(error) => { fail_sync(mut s, list_id, error.message("Could not send the request.")); false },
+    }
+}
+
+priv fn fail_sync(mut s: State, list_id: str, reason: str) {
+    let i = list_index(s.tasks, list_id) ?? return
+    s.tasks.lists[i].error = reason.clone()
+    s.tasks.stale = true
+}
+
+/// TickTick has answered the request for the tasks of a list.
+pub fn finish_sync(
+    mut s: State,
+    list_id: str,
+    asked_at: u64,
+    window: bool,
+    result: Result<plugin.HttpResponse, plugin.Error>,
+) needs { plugin.Http, std.sys.Clock } {
+    if list_index(s.tasks, list_id) is .None { return }
+    match bladetick.api.open_task_reply(result) {
+        .Ok(reader) => s.tasks.replies.push(TaskReply { list_id: list_id.clone(), asked_at, reader: move reader }),
+        .Err(error) => {
+            if error is .Status { .. } && list_id == bladetick.store.INBOX_ID && !window && send_sync(mut s, list_id, true) { return }
+            fail_sync(mut s, list_id, error.message())
+        },
+    }
+}
+
+// --- Work in slices ---
+
+/// Do the waiting work that fits into the fuel of this event: read the cache, read the replies, save the
+/// tasks, send the next requests, and work out the rows.
+pub fn work(mut s: State) needs { plugin.Http, plugin.Store, plugin.Notify, plugin.Budget, std.sys.Clock } {
+    let fresh = plugin.Budget.remaining() > FRESH_FUEL
+    if fresh && s.tasks.stale && !is_reading_cache(s.tasks) && shows_rows(s) {
+        // The rows come first, because the rest of the work can take the fuel of many events.
+        s.tasks.stale = !refresh_rows(mut s)
+        fresh = false
+    }
+    while has_work(s) {
+        if is_reading_cache(s.tasks) {
+            if !read_cache(mut s) { break }
+            start_due_sync(mut s)
+        } else if !s.tasks.replies.is_empty() {
+            if !read_reply_tasks(mut s, fresh) { break }
+        } else if !drop_gone(mut s.tasks) || !save_next(mut s) {
+            break
+        }
+        fresh = false
+    }
+    settle(mut s)
+}
+
+priv fn has_work(s: State) -> bool {
+    if is_reading_cache(s.tasks) || !s.tasks.replies.is_empty() || !s.tasks.gone.is_empty() { return true }
+    for list in s.tasks.lists { if !list.is_saved() { return true } }
+    false
+}
+
+/// The list is on top, or the task screen that hides it. Add Task has its own rows.
+priv fn shows_rows(s: State) -> bool { s.tasks.keeps_tasks && !(top_screen(s) is .Add) }
+
+/// End an event: send the waiting requests, work out the rows, and ask for another event when work is
+/// left. An event of the user calls only this, so that the rows are always right after it.
+pub fn settle(mut s: State) needs { plugin.Http, plugin.Notify, plugin.Budget, std.sys.Clock } {
+    send_syncs(mut s)
+    finish_sync_run(mut s)
+    let more = has_work(s)
+    // The rows of a hidden list can wait until it is on top again.
+    if s.tasks.stale && shows_rows(s) {
+        if plugin.Budget.remaining() > ROWS_FUEL && refresh_rows(mut s) { s.tasks.stale = false } else { more = true }
+    }
+    if more { plugin.Budget.yield_now() }
+}
+
+/// An event that has done nothing yet has more fuel than this.
+priv const FRESH_FUEL: u64 = 4_800_000
+/// Fuel to compare a reply with the changes of the user, and to show it.
+priv const APPLY_FUEL: u64 = 1_500_000
+
+/// Read the cache of each list. False when the fuel of this event ends first.
+priv fn read_cache(mut s: State) -> bool needs { plugin.Store, plugin.Budget } {
+    while true {
+        if s.tasks.cache_read is .None {
+            let next: Option<u64> = .None
+            for i in 0..s.tasks.lists.len() { if !s.tasks.lists[i].loaded { next = .Some(i); break } }
+            let i = next ?? return true
+            s.tasks.stale = true
+            let list_id = s.tasks.lists[i].id.clone()
+            match bladetick.store.load_head(list_id) {
+                .Some(head) => {
+                    s.tasks.lists[i].synced_ms = head.synced_ms
+                    s.tasks.lists[i].stored_parts = head.parts
+                    s.tasks.cache_read = .Some(CacheRead { list_id, head, part: 0, reader: .None })
+                },
+                .None => { s.tasks.lists[i].loaded = true; continue },
+            }
+        }
+        let .Some(read) = std.mem.replace(mut s.tasks.cache_read, Option<CacheRead>.None) else { continue }
+        let i = list_index(s.tasks, read.list_id) ?? continue
+        let whole = read_parts(mut s.tasks.lists[i], mut read)
+        if !whole { s.tasks.cache_read = .Some(move read); return false }
+        s.tasks.lists[i].loaded = true
+    }
+    true
+}
+
+/// Read the parts of one stored list. False when the fuel of this event ends first.
+priv fn read_parts(mut list: TaskList, mut read: CacheRead) -> bool needs { plugin.Store, plugin.Budget } {
+    while read.part < read.head.parts {
+        let left = plugin.Budget.remaining()
+        if read.reader is .None {
+            if left < PART_FUEL { return false }
+            let reader = bladetick.store.open_part(read.list_id, read.head, read.part)
+            if reader is .None {
+                // The last write of this list was interrupted. Without a time, the list syncs now.
+                list.tasks = []
+                list.part_sizes = []
+                list.synced_ms = 0
+                return true
+            }
+            read.reader = move reader
+            list.part_sizes.push(0)
+            left = plugin.Budget.remaining()
+        }
+        let .Some(reader) = std.mem.replace(mut read.reader, Option<bladetick.store.PartReader>.None) else { continue }
+        // Enough tasks for the fuel that is left, because each look at the fuel costs as much as a task.
+        let count: u64 = if left > READ_RESERVE { (left - READ_RESERVE) / READ_TASK_FUEL } else { 0 }
+        while true {
+            if count == 0 { read.reader = .Some(move reader); return false }
+            count -= 1
+            match reader.next() {
+                .Some(task) => {
+                    list.part_sizes[read.part] += task.raw.len() + 1
+                    list.tasks.push(task)
+                },
+                .None => break,
+            }
+        }
+        read.part += 1
+    }
+    true
+}
+
+/// Read the first waiting reply. False when the fuel of this event ends first.
+priv fn read_reply_tasks(mut s: State, fresh: bool) -> bool needs { plugin.Store, plugin.Budget, std.sys.Clock } {
+    let reply = (try s.tasks.replies.remove(0)).ok() ?? return true
+    let step = reply.reader.read(fresh)
+    match step {
+        .More => { let _ = try s.tasks.replies.insert(0, move reply); return false },
+        .Failed(error) => { fail_sync(mut s, reply.list_id, error.message()); return true },
+        .Done => (),
+    }
+    if plugin.Budget.remaining() < APPLY_FUEL { let _ = try s.tasks.replies.insert(0, move reply); return false }
+    apply_reply(mut s, move reply)
+    true
+}
+
+/// Replace the tasks of a list with the ones from TickTick, except what the user changed after the
+/// request.
+priv fn apply_reply(mut s: State, move reply: TaskReply) needs { plugin.Store, std.sys.Clock } {
+    let list_id = reply.list_id.clone()
+    let asked_at = reply.asked_at
+    let i = list_index(s.tasks, list_id) ?? return
+    if asked_at < s.tasks.lists[i].asked_at { return }
+    s.tasks.lists[i].tasks = std.mem.replace(mut reply.reader.tasks, [])
+    s.tasks.lists[i].part_sizes = reply.reader.part_sizes.clone()
+    s.tasks.lists[i].unsaved = []
+    for part in 0..reply.reader.part_sizes.len() { s.tasks.lists[i].unsaved.push(part) }
+    keep_changes(mut s.tasks, i, asked_at)
+    s.tasks.lists[i].asked_at = asked_at
+    s.tasks.lists[i].synced_ms = clock_ms()
+    s.tasks.lists[i].new_head = true
+    s.tasks.lists[i].error = ""
+    s.tasks.lists[i].loaded = true
+    s.tasks.stale = true
+    for mark in s.tasks.marks {
+        if mark.list_id == list_id && mark.since < asked_at { forget_mark(mut s, list_id); break }
+    }
+}
+
+/// Save one part or one head. The parts of a list go first, so that the head never names a part that is
+/// not there. False when the fuel of this event ends first.
+priv fn save_next(mut s: State) -> bool needs { plugin.Store, plugin.Budget } {
+    for i in 0..s.tasks.lists.len() {
+        if s.tasks.lists[i].is_saved() { continue }
+        let list_id = s.tasks.lists[i].id.clone()
+        // Without a time, the list never came from TickTick, so the next launch must sync it.
+        if s.tasks.lists[i].synced_ms != 0 {
+            if !s.tasks.lists[i].unsaved.is_empty() {
+                let part = s.tasks.lists[i].unsaved[0]
+                if plugin.Budget.remaining() < SAVE_FUEL + s.tasks.lists[i].part_sizes[part] * SAVE_BYTE_FUEL { return false }
+                let _ = try s.tasks.lists[i].unsaved.remove(0)
+                if (try bladetick.store.save_part(list_id, s.tasks.lists[i].synced_ms, part, s.tasks.lists[i].tasks)) is .Err(error) {
+                    drop_unsaved(mut s, i, error)
+                }
+                clear_mark(mut s, list_id)
+                return true
+            }
+            if plugin.Budget.remaining() < SAVE_FUEL { return false }
+            let head = bladetick.store.ListHead { synced_ms: s.tasks.lists[i].synced_ms, parts: s.tasks.lists[i].part_sizes.len() }
+            if (try bladetick.store.save_head(list_id, head, s.tasks.lists[i].stored_parts)) is .Err(error) { drop_unsaved(mut s, i, error) }
+            else { s.tasks.lists[i].stored_parts = head.parts }
+        }
+        s.tasks.lists[i].new_head = false
+        s.tasks.lists[i].unsaved = []
+        if !s.tasks.keeps_tasks {
+            s.tasks.lists[i].tasks = []
+            s.tasks.lists[i].part_sizes = []
+            s.tasks.lists[i].loaded = false
+        }
+        clear_mark(mut s, list_id)
+        return true
+    }
+    true
+}
+
+/// A list did not fit into the store. Delete what the store has of it, so that the next launch syncs
+/// it. The tasks stay in memory.
+priv fn drop_unsaved(mut s: State, i: u64, error: plugin.Error) needs { plugin.Store } {
+    bladetick.store.drop_list(s.tasks.lists[i].id)
+    s.tasks.lists[i].new_head = false
+    s.tasks.lists[i].unsaved = []
+    s.tasks.lists[i].stored_parts = 0
+    s.tasks.lists[i].error = "The tasks could not be saved: ${error.message("the store failed")}"
+    s.tasks.stale = true
+}
+
+/// End a sync when nothing is left of it.
+priv fn finish_sync_run(mut s: State) needs { plugin.Notify } {
+    if is_syncing(s) { s.tasks.syncing = true; return }
+    if !s.tasks.syncing { return }
+    s.tasks.syncing = false
+    // No reply is on its way, so no reply can bring an old state back.
+    let kept: Vec<LocalChange> = []
+    for change in s.tasks.changes { if change.settled_at is .None { kept.push(change.clone()) } }
+    s.tasks.changes = move kept
+    if !s.tasks.tell_user { return }
+    s.tasks.tell_user = false
+    let failed = !s.tasks.sync_error.is_empty()
+    let count: u64 = 0
+    for list in s.tasks.lists {
+        count += list.tasks.len()
+        if !list.error.is_empty() { failed = true }
+    }
+    if !failed { plugin.Notify.toast("Synced ${counted(s.tasks.lists.len(), "list")}, ${counted(count, "task")}") }
+}
+
+pub fn counted(count: u64, noun: str) -> str {
+    if count == 1 { "1 $noun" } else { "$count ${noun}s" }
+}
